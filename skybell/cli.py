@@ -8,28 +8,54 @@ import json
 import logging
 import os
 import re
+import signal
 import sys
+import threading
 from pathlib import Path
 
-from .apk_extract import ApkExtractError, extract_haiku_from_apk
+from .apk_extract import (
+    ApkExtractError,
+    FirebaseConfig,
+    extract_apk_config,
+    extract_haiku_from_apk,
+)
 from .backchannel import (
     DEFAULT_BACKCHANNEL_SOCK,
     forward_stdin_to_backchannel,
     send_test_tone_to_backchannel,
 )
+from .fcm import (
+    AlarmPushEvent,
+    FcmCredentials,
+    FcmError,
+    McsClient,
+    register_fcm_credentials,
+)
+from .ha_notify import MqttDiscoveryPublisher, WebhookPublisher, parse_mqtt_url
 from .mws import (
     LiveVideoDeviceType,
     MwsAuthError,
     MwsClient,
     MwsError,
+    NotificationSubscription,
+    NotificationType,
+    SessionState,
     StreamProtocol,
     load_dotenv,
 )
+from .prewarm import DEFAULT_PREWARM_URL, PersistentStreamKeeper, StreamPrewarmer
 from .srtp_pipeline import run_srtp_stream
 
 
 def _default_state_path() -> Path:
     return Path(os.environ.get("SKYBELL_STATE_FILE", "data/state.json"))
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _build_client(args: argparse.Namespace) -> MwsClient:
@@ -261,14 +287,355 @@ def cmd_talk(args: argparse.Namespace) -> int:
 
 
 def cmd_extract_haiku(args: argparse.Namespace) -> int:
-    haiku = extract_haiku_from_apk(args.apk_path)
     if args.save:
+        apk_cfg = extract_apk_config(args.apk_path)
         client = _build_client(args)
-        client.state.haiku = haiku
+        client.state.haiku = apk_cfg.haiku
+        fb = apk_cfg.firebase
+        fcm_state = dict(client.state.fcm) if isinstance(client.state.fcm, dict) else {}
+        fcm_state["firebase"] = {
+            "api_key": fb.api_key,
+            "app_id": fb.app_id,
+            "gcm_sender_id": fb.gcm_sender_id,
+            "project_id": fb.project_id,
+            "cert_sha1": fb.cert_sha1,
+            "package_name": fb.package_name,
+        }
+        client.state.fcm = fcm_state
         client.state.save(client.state_path)
-        print(f"Extracted ALARM_HAIKU ({len(haiku)} chars) and saved to {client.state_path}")
+        print(
+            f"Extracted ALARM_HAIKU ({len(apk_cfg.haiku)} chars) and Firebase FCM config "
+            f"into {client.state_path}"
+        )
         return 0
+    haiku = extract_haiku_from_apk(args.apk_path)
     print(f"ALARM_HAIKU={haiku}")
+    return 0
+
+
+def _firebase_config_from_state(client: MwsClient, apk_path: str = "") -> FirebaseConfig:
+    raw_fb = (client.state.fcm or {}).get("firebase") if isinstance(client.state.fcm, dict) else None
+    if isinstance(raw_fb, dict) and all(
+        raw_fb.get(k) for k in ("api_key", "app_id", "gcm_sender_id", "project_id", "cert_sha1")
+    ):
+        return FirebaseConfig(
+            api_key=str(raw_fb["api_key"]),
+            app_id=str(raw_fb["app_id"]),
+            gcm_sender_id=str(raw_fb["gcm_sender_id"]),
+            project_id=str(raw_fb["project_id"]),
+            cert_sha1=str(raw_fb["cert_sha1"]),
+            package_name=str(raw_fb.get("package_name") or "com.alarm.alarmmobile.android"),
+        )
+    if apk_path:
+        apk_cfg = extract_apk_config(apk_path)
+        fb = apk_cfg.firebase
+        fcm_state = dict(client.state.fcm) if isinstance(client.state.fcm, dict) else {}
+        fcm_state["firebase"] = {
+            "api_key": fb.api_key,
+            "app_id": fb.app_id,
+            "gcm_sender_id": fb.gcm_sender_id,
+            "project_id": fb.project_id,
+            "cert_sha1": fb.cert_sha1,
+            "package_name": fb.package_name,
+        }
+        if not client.state.haiku:
+            client.state.haiku = apk_cfg.haiku
+        client.state.fcm = fcm_state
+        client.state.save(client.state_path)
+        return fb
+    raise ApkExtractError(
+        "Firebase FCM config is not in state.json yet. Run "
+        "`python3 -m skybell extract-haiku <alarm.apkm> --save` first (or pass --apk-path)."
+    )
+
+
+def _select_rules_to_subscribe(
+    subscriptions: list[NotificationSubscription],
+    mode: str,
+) -> list[NotificationSubscription]:
+    if mode == "none":
+        return []
+    selected: list[NotificationSubscription] = []
+    for sub in subscriptions:
+        if sub.is_subscribed or sub.notification_id <= 0:
+            continue
+        if mode == "all":
+            selected.append(sub)
+        elif mode == "doorbell":
+            text = f"{sub.name} {sub.description}".lower()
+            if sub.notification_type == int(NotificationType.DOORBELL_CALL) or any(
+                kw in text for kw in ("doorbell", "skybell", "video doorbell")
+            ):
+                selected.append(sub)
+    return selected
+
+
+def cmd_notifications(args: argparse.Namespace) -> int:
+    client = _build_client(args)
+    settings = client.get_push_notification_settings()
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "subscribed_to_push": settings.subscribed_to_push,
+                    "push_paused": settings.push_paused,
+                    "subscriptions": [
+                        {
+                            "notification_id": s.notification_id,
+                            "notification_type": s.notification_type,
+                            "name": s.name,
+                            "description": s.description,
+                            "is_subscribed": s.is_subscribed,
+                            "num_recipients": s.num_recipients,
+                        }
+                        for s in settings.subscriptions
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(
+        f"Push enabled for this bridge device: {settings.subscribed_to_push} "
+        f"(paused={settings.push_paused})"
+    )
+    for sub in settings.subscriptions:
+        mark = "[x]" if sub.is_subscribed else "[ ]"
+        print(
+            f"  {mark} id={sub.notification_id} type={sub.notification_type} "
+            f"name={sub.name!r} desc={sub.description!r}"
+        )
+    return 0
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    logger = logging.getLogger(__name__)
+    client = _build_client(args)
+    firebase_cfg = _firebase_config_from_state(client, apk_path=args.apk_path)
+
+    cameras = []
+    try:
+        cameras = client.get_doorbell_cameras()
+    except MwsError as exc:
+        logger.warning("Could not fetch doorbell camera list for discovery metadata: %s", exc)
+
+    fcm_state = dict(client.state.fcm) if isinstance(client.state.fcm, dict) else {}
+    creds = None if args.force_reregister else FcmCredentials.from_dict(fcm_state)
+    fresh_token = False
+    if creds is None:
+        logger.info("Registering new headless Android FCM device with Google...")
+        creds = register_fcm_credentials(firebase_cfg)
+        fcm_state.update(creds.to_dict())
+        client.state.fcm = fcm_state
+        client.state.save(client.state_path)
+        fresh_token = True
+        logger.info("Registered FCM device cleanly (state saved to %s)", client.state_path)
+
+    device_name = (
+        args.device_name
+        or os.environ.get("SKYBELL_PUSH_DEVICE_NAME", "").strip()
+        or "Home Assistant SkyBell"
+    )
+    settings = client.get_push_notification_settings()
+    if not settings.subscribed_to_push:
+        logger.info("Registering push device %r with Alarm.com...", device_name)
+        settings = client.subscribe_push_device(
+            creds.fcm_token,
+            contact_description=device_name,
+            turn_on=True,
+        )
+    elif fresh_token:
+        logger.info("Updating Alarm.com push device token...")
+        settings = client.update_push_device_token(creds.fcm_token)
+
+    subscribe_mode = (
+        args.subscribe
+        or os.environ.get("SKYBELL_PUSH_SUBSCRIBE", "").strip()
+        or "doorbell"
+    )
+    to_sub = _select_rules_to_subscribe(settings.subscriptions, subscribe_mode)
+    if to_sub:
+        names = [s.name or str(s.notification_id) for s in to_sub]
+        logger.info("Subscribing bridge push device to Alarm.com rule(s): %s", ", ".join(names))
+        client.subscribe_notifications(to_subscribe=to_sub)
+
+    mqtt_url = args.mqtt_url or os.environ.get("SKYBELL_MQTT_URL", "").strip()
+    webhook_url = args.webhook_url or os.environ.get("SKYBELL_WEBHOOK_URL", "").strip()
+    prewarm_url = args.prewarm_url or os.environ.get("SKYBELL_PREWARM_URL", "").strip()
+
+    button_reset = (
+        args.button_reset_seconds
+        if args.button_reset_seconds is not None
+        else float(os.environ.get("SKYBELL_BUTTON_RESET_SECONDS", "5"))
+    )
+    motion_reset = (
+        args.motion_reset_seconds
+        if args.motion_reset_seconds is not None
+        else float(os.environ.get("SKYBELL_MOTION_RESET_SECONDS", "65"))
+    )
+
+    mqtt_pub: MqttDiscoveryPublisher | None = None
+    if mqtt_url:
+        mqtt_cfg = parse_mqtt_url(
+            mqtt_url,
+            username=args.mqtt_username or os.environ.get("SKYBELL_MQTT_USERNAME", ""),
+            password=args.mqtt_password or os.environ.get("SKYBELL_MQTT_PASSWORD", ""),
+            discovery_prefix=(
+                args.mqtt_prefix
+                or os.environ.get("SKYBELL_MQTT_DISCOVERY_PREFIX", "homeassistant")
+            ),
+            base_topic=(
+                args.mqtt_topic
+                or os.environ.get("SKYBELL_MQTT_BASE_TOPIC", "skybell")
+            ),
+        )
+        mqtt_pub = MqttDiscoveryPublisher(
+            mqtt_cfg,
+            cameras=cameras,
+            button_reset_seconds=button_reset,
+            motion_reset_seconds=motion_reset,
+        )
+        mqtt_pub.start()
+
+    webhook_pub: WebhookPublisher | None = None
+    if webhook_url:
+        webhook_pub = WebhookPublisher(webhook_url)
+        logger.info("Webhook notifications enabled -> %s", webhook_url)
+
+    prewarmer: StreamPrewarmer | None = None
+    if _env_bool("SKYBELL_PERSISTENT_STREAM"):
+        logger.info("SKYBELL_PERSISTENT_STREAM is enabled; skipping redundant motion/press pre-warming.")
+    elif prewarm_url:
+        raw_prewarm_sec = os.environ.get("SKYBELL_PREWARM_SECONDS", "").strip()
+        prewarm_seconds = (
+            args.prewarm_seconds
+            if args.prewarm_seconds is not None
+            else (float(raw_prewarm_sec) if raw_prewarm_sec else motion_reset)
+        )
+        prewarm_max_seconds = (
+            args.prewarm_max_seconds
+            if args.prewarm_max_seconds is not None
+            else float(os.environ.get("SKYBELL_PREWARM_MAX_SECONDS", "300"))
+        )
+        raw_events = (
+            args.prewarm_events
+            or os.environ.get("SKYBELL_PREWARM_EVENTS", "").strip()
+            or "motion,press"
+        )
+        trigger_events = tuple(e.strip().lower() for e in raw_events.split(",") if e.strip())
+        prewarmer = StreamPrewarmer(
+            prewarm_url,
+            hold_seconds=prewarm_seconds,
+            max_session_seconds=prewarm_max_seconds,
+            trigger_events=trigger_events,
+            retry_delay_seconds=args.prewarm_retry_seconds,
+        )
+        logger.info(
+            "Stream pre-warming enabled -> %s (events=%s, hold=%.0fs, max=%.0fs)",
+            prewarmer.safe_url,
+            ",".join(sorted(prewarmer.trigger_events)),
+            prewarmer.hold_seconds,
+            prewarmer.max_session_seconds,
+        )
+
+    if mqtt_pub is None and webhook_pub is None and prewarmer is None:
+        logger.info(
+            "Neither MQTT, Webhook, nor Pre-warm URL is configured; printing received events as JSON to stdout."
+        )
+
+    state_lock = threading.Lock()
+
+    def _on_persistent_id(_pid: str) -> None:
+        with state_lock:
+            # Reload state.json first so we never clobber MWS tokens refreshed by `skybell stream`.
+            latest = SessionState.load(client.state_path)
+            cur = dict(latest.fcm) if isinstance(latest.fcm, dict) else {}
+            cur.update(creds.to_dict())
+            latest.fcm = cur
+            latest.save(client.state_path)
+            client.state.fcm = cur
+
+    def _on_event(event: AlarmPushEvent) -> None:
+        if args.print_raw:
+            print(json.dumps({"persistent_id": event.persistent_id, "raw": event.raw_data}), file=sys.stderr, flush=True)
+        if args.doorbell_only and event.kind not in ("press", "motion"):
+            logger.debug("Ignoring non-doorbell event (kind=%s, event_type=%d)", event.kind, event.event_type_id)
+            return
+        if prewarmer is not None:
+            prewarmer.trigger(event)
+        if mqtt_pub is not None:
+            mqtt_pub.publish_event(event)
+        if webhook_pub is not None:
+            webhook_pub.publish_event(event)
+        if mqtt_pub is None and webhook_pub is None:
+            print(json.dumps(event.to_payload()), flush=True)
+
+    stop_event = threading.Event()
+
+    def _handle_sig(signum: int, _frame: object) -> None:
+        logger.info("Received signal %d; shutting down push listener...", signum)
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    mcs = McsClient(
+        creds,
+        on_event=_on_event,
+        on_persistent_id=_on_persistent_id,
+    )
+    try:
+        mcs.run_forever(stop_event)
+    finally:
+        if prewarmer is not None:
+            prewarmer.close()
+        if mqtt_pub is not None:
+            mqtt_pub.close()
+    return 0
+
+
+def cmd_keepalive(args: argparse.Namespace) -> int:
+    logger = logging.getLogger(__name__)
+    url = (
+        args.url
+        or os.environ.get("SKYBELL_PERSISTENT_STREAM_URL", "").strip()
+        or os.environ.get("SKYBELL_PREWARM_URL", "").strip()
+        or DEFAULT_PREWARM_URL
+    )
+    retry_seconds = (
+        args.retry_seconds
+        if args.retry_seconds is not None
+        else float(os.environ.get("SKYBELL_PERSISTENT_RETRY_SECONDS", "10"))
+    )
+    max_retry_seconds = (
+        args.max_retry_seconds
+        if args.max_retry_seconds is not None
+        else float(os.environ.get("SKYBELL_PERSISTENT_MAX_RETRY_SECONDS", "60"))
+    )
+    keeper = PersistentStreamKeeper(
+        url,
+        startup_delay_seconds=args.startup_delay,
+        retry_delay_seconds=retry_seconds,
+        max_retry_delay_seconds=max_retry_seconds,
+    )
+    logger.info(
+        "Starting 24/7 persistent stream keeper -> %s (retry=%.0fs..%.0fs)",
+        keeper.safe_url,
+        keeper.retry_delay_seconds,
+        keeper.max_retry_delay_seconds,
+    )
+
+    stop_event = threading.Event()
+
+    def _handle_sig(signum: int, _frame: object) -> None:
+        logger.info("Received signal %d; stopping persistent stream keeper...", signum)
+        stop_event.set()
+        keeper.close_active()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    keeper.run_forever(stop_event)
     return 0
 
 
@@ -445,7 +812,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_haiku = sub.add_parser(
         "extract-haiku",
-        help="Extract ALARM_HAIKU from an official Alarm.com Android .apk or .apkm file",
+        help="Extract ALARM_HAIKU (and with --save, Firebase FCM config) from an Alarm.com .apk/.apkm",
     )
     p_haiku.add_argument(
         "apk_path",
@@ -454,9 +821,155 @@ def build_parser() -> argparse.ArgumentParser:
     p_haiku.add_argument(
         "--save",
         action="store_true",
-        help="Save the extracted Haiku directly into the state JSON file instead of printing it",
+        help="Save extracted ALARM_HAIKU and Firebase FCM config directly into state.json",
     )
     p_haiku.set_defaults(func=cmd_extract_haiku)
+
+    p_notif = sub.add_parser(
+        "notifications",
+        help="List Alarm.com push notification status and rules for this bridge device",
+    )
+    p_notif.add_argument("--json", action="store_true", help="Output JSON")
+    p_notif.set_defaults(func=cmd_notifications)
+
+    p_events = sub.add_parser(
+        "events",
+        help="Listen for instant Alarm.com doorbell push notifications and publish to Home Assistant (MQTT and/or Webhook)",
+    )
+    p_events.add_argument(
+        "--device-name",
+        default="",
+        help="Name shown in Alarm.com's push recipients list (default: $SKYBELL_PUSH_DEVICE_NAME or 'Home Assistant SkyBell')",
+    )
+    p_events.add_argument(
+        "--apk-path",
+        default="",
+        help="Optional Alarm.com .apk/.apkm path if Firebase config has not been saved to state.json yet",
+    )
+    p_events.add_argument(
+        "--subscribe",
+        choices=("doorbell", "all", "none"),
+        default=None,
+        help="Which Alarm.com notification rules to auto-subscribe this bridge device to (default: $SKYBELL_PUSH_SUBSCRIBE or doorbell)",
+    )
+    p_events.add_argument(
+        "--mqtt-url",
+        default="",
+        help="MQTT broker URL, e.g. mqtt://user:pass@127.0.0.1:1883 (default: $SKYBELL_MQTT_URL)",
+    )
+    p_events.add_argument(
+        "--mqtt-username",
+        default="",
+        help="Optional MQTT username override (default: $SKYBELL_MQTT_USERNAME)",
+    )
+    p_events.add_argument(
+        "--mqtt-password",
+        default="",
+        help="Optional MQTT password override (default: $SKYBELL_MQTT_PASSWORD)",
+    )
+    p_events.add_argument(
+        "--mqtt-prefix",
+        default="",
+        help="Home Assistant MQTT discovery prefix (default: $SKYBELL_MQTT_DISCOVERY_PREFIX or homeassistant)",
+    )
+    p_events.add_argument(
+        "--mqtt-topic",
+        default="",
+        help="Base MQTT topic for state/event payloads (default: $SKYBELL_MQTT_BASE_TOPIC or skybell)",
+    )
+    p_events.add_argument(
+        "--webhook-url",
+        default="",
+        help="Home Assistant webhook URL to POST JSON events to (default: $SKYBELL_WEBHOOK_URL)",
+    )
+    p_events.add_argument(
+        "--button-reset-seconds",
+        type=float,
+        default=None,
+        help="Seconds before MQTT doorbell button binary_sensor resets to OFF (default: $SKYBELL_BUTTON_RESET_SECONDS or 5)",
+    )
+    p_events.add_argument(
+        "--motion-reset-seconds",
+        type=float,
+        default=None,
+        help="Seconds before MQTT motion binary_sensor resets to OFF (default: $SKYBELL_MOTION_RESET_SECONDS or 65)",
+    )
+    p_events.add_argument(
+        "--prewarm-url",
+        default="",
+        help=(
+            "Optional go2rtc stream URL to hold warm on motion/press events, e.g. "
+            "http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell (default: $SKYBELL_PREWARM_URL)"
+        ),
+    )
+    p_events.add_argument(
+        "--prewarm-seconds",
+        type=float,
+        default=None,
+        help="Seconds to keep the pre-warmed stream open after the last event (default: $SKYBELL_PREWARM_SECONDS or motion reset timeout)",
+    )
+    p_events.add_argument(
+        "--prewarm-max-seconds",
+        type=float,
+        default=None,
+        help="Max continuous seconds for a single pre-warm session (default: $SKYBELL_PREWARM_MAX_SECONDS or 300; 0 disables cap)",
+    )
+    p_events.add_argument(
+        "--prewarm-events",
+        default="",
+        help="Comma-separated event kinds that trigger pre-warming (default: $SKYBELL_PREWARM_EVENTS or motion,press)",
+    )
+    p_events.add_argument(
+        "--prewarm-retry-seconds",
+        type=float,
+        default=5.0,
+        help="Seconds to wait before retrying if go2rtc closes a pre-warm stream early (default: 5.0)",
+    )
+    p_events.add_argument(
+        "--doorbell-only",
+        action="store_true",
+        help="Only forward doorbell button press and motion events (ignore unrelated Alarm.com notifications)",
+    )
+    p_events.add_argument(
+        "--force-reregister",
+        action="store_true",
+        help="Force a fresh Google Android checkin + FCM token registration",
+    )
+    p_events.add_argument(
+        "--print-raw",
+        action="store_true",
+        help="Log raw Alarm.com FCM payload JSON to stderr (useful for inspecting event fields)",
+    )
+    p_events.set_defaults(func=cmd_events)
+
+    p_keep = sub.add_parser(
+        "keepalive",
+        help="Hold a go2rtc SkyBell stream open 24/7 (used when SKYBELL_PERSISTENT_STREAM=true)",
+    )
+    p_keep.add_argument(
+        "--url",
+        default="",
+        help=f"go2rtc stream URL to hold open (default: $SKYBELL_PERSISTENT_STREAM_URL or {DEFAULT_PREWARM_URL})",
+    )
+    p_keep.add_argument(
+        "--startup-delay",
+        type=float,
+        default=3.0,
+        help="Seconds to wait before opening the initial stream so go2rtc finishes binding (default: 3.0)",
+    )
+    p_keep.add_argument(
+        "--retry-seconds",
+        type=float,
+        default=None,
+        help="Initial reconnect delay after a stream drop (default: $SKYBELL_PERSISTENT_RETRY_SECONDS or 10)",
+    )
+    p_keep.add_argument(
+        "--max-retry-seconds",
+        type=float,
+        default=None,
+        help="Maximum exponential backoff reconnect delay (default: $SKYBELL_PERSISTENT_MAX_RETRY_SECONDS or 60)",
+    )
+    p_keep.set_defaults(func=cmd_keepalive)
 
     return parser
 
@@ -477,7 +990,7 @@ def main(argv: list[str] | None = None) -> int:
     except MwsAuthError as exc:
         print(f"Authentication error: {exc}", file=sys.stderr)
         return 2
-    except (MwsError, ApkExtractError) as exc:
+    except (MwsError, ApkExtractError, FcmError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

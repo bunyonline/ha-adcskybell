@@ -8,11 +8,13 @@ import json
 import logging
 import os
 import stat
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _xml_escape
 from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -40,6 +42,15 @@ class LiveVideoDeviceType(IntEnum):
     DOORBELL = 0
     BUTTERFLY_MX_PANEL = 1
     WEB_RTC = 2
+
+
+class NotificationType(IntEnum):
+    UNKNOWN = 0
+    DOORBELL_CALL = 43
+    CALL_OUT = 63
+    VIDEO_DEVICE_LOW_BATTERY = 74
+    INTERCOM_CALL = 82
+    VIDEO_INTERCOM_CALL = 130
 
 
 class MwsError(RuntimeError):
@@ -76,12 +87,14 @@ class SessionState:
     two_factor_id: str = ""
     mobile_device_uid: str = field(default_factory=lambda: str(uuid.uuid4()))
     haiku: str = ""
+    fcm: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> SessionState:
         if not path.exists():
             return cls()
         data = json.loads(path.read_text(encoding="utf-8"))
+        raw_fcm = data.get("fcm")
         state = cls(
             session_token=data.get("session_token", ""),
             seamless_login_token=data.get("seamless_login_token", ""),
@@ -90,12 +103,13 @@ class SessionState:
             two_factor_id=data.get("two_factor_id", ""),
             mobile_device_uid=data.get("mobile_device_uid") or str(uuid.uuid4()),
             haiku=data.get("haiku", ""),
+            fcm=dict(raw_fcm) if isinstance(raw_fcm, dict) else {},
         )
         return state
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
         try:
             os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
@@ -157,6 +171,42 @@ class RtspEndpoint:
     rtsp_url: str
     supports_downstream_audio: bool
     buffer_ms: int
+
+
+@dataclass
+class NotificationSubscription:
+    name: str
+    description: str
+    notification_type: int
+    notification_id: int
+    edit_url: str = ""
+    state_value: int = 0
+    is_subscribed: bool = False
+    num_recipients: int = 0
+    is_read_only: bool = False
+    can_be_deleted: bool = False
+    can_be_paused: bool = False
+
+    def to_xml(self, *, subscribed: bool | None = None) -> str:
+        sub_flag = self.is_subscribed if subscribed is None else subscribed
+        esc = lambda s: _xml_escape(s, {'"': "&quot;", "'": "&apos;"})
+        return (
+            f'<nsi n="{esc(self.name)}" d="{esc(self.description)}" '
+            f'nt="{self.notification_type}" ni="{self.notification_id}" '
+            f'eu="{esc(self.edit_url)}" nst="{self.state_value}" '
+            f's="{str(sub_flag).lower()}" nr="{self.num_recipients}" '
+            f'ro="{str(self.is_read_only).lower()}" '
+            f'cbd="{str(self.can_be_deleted).lower()}" '
+            f'cbp="{str(self.can_be_paused).lower()}"/>'
+        )
+
+
+@dataclass
+class PushNotificationSettings:
+    subscribed_to_push: bool
+    push_paused: bool
+    notifications_paused_bits: int
+    subscriptions: list[NotificationSubscription] = field(default_factory=list)
 
 
 @dataclass
@@ -226,6 +276,7 @@ _SENSITIVE_KEYS = frozenset(
         "SeamlessLoginToken",
         "TwoFactorId",
         "Haiku",
+        "DevicePushToken",
     }
 )
 
@@ -620,6 +671,95 @@ class MwsClient:
             {
                 "DeviceId": str(device_id),
                 "ForDevice": str(int(for_device)),
+            },
+        )
+
+    @staticmethod
+    def _parse_push_notification_settings(root: ET.Element) -> PushNotificationSettings:
+        subs: list[NotificationSubscription] = []
+        nssl = root.find("nssl")
+        if nssl is not None:
+            for item in nssl.findall("nsi"):
+                a = item.attrib
+                subs.append(
+                    NotificationSubscription(
+                        name=a.get("n", ""),
+                        description=a.get("d", ""),
+                        notification_type=_parse_int(a.get("nt"), -1),
+                        notification_id=_parse_int(a.get("ni"), -1),
+                        edit_url=a.get("eu", ""),
+                        state_value=_parse_int(a.get("nst"), 0),
+                        is_subscribed=_parse_bool(a.get("s"), False),
+                        num_recipients=_parse_int(a.get("nr"), 0),
+                        is_read_only=_parse_bool(a.get("ro"), False),
+                        can_be_deleted=_parse_bool(a.get("cbd"), False),
+                        can_be_paused=_parse_bool(a.get("cbp"), False),
+                    )
+                )
+        return PushNotificationSettings(
+            subscribed_to_push=_parse_bool(root.attrib.get("stpn"), False),
+            push_paused=_parse_bool(root.attrib.get("pnp"), False),
+            notifications_paused_bits=_parse_int(root.attrib.get("npb"), 0),
+            subscriptions=subs,
+        )
+
+    def get_push_notification_settings(
+        self,
+        *,
+        get_updated: bool = True,
+    ) -> PushNotificationSettings:
+        """Fetch push device subscription status and available notification rules."""
+        root = self._authenticated_post(
+            "GetPushNotificationSettings",
+            {"GetUpdatedNotifications": str(get_updated).lower()},
+        )
+        return self._parse_push_notification_settings(root)
+
+    def subscribe_push_device(
+        self,
+        fcm_token: str,
+        *,
+        contact_description: str = "Home Assistant SkyBell",
+        turn_on: bool = True,
+        get_updated: bool = True,
+    ) -> PushNotificationSettings:
+        """Register or toggle this virtual device's FCM push token with Alarm.com."""
+        params: dict[str, str] = {
+            "TurnOn": str(turn_on).lower(),
+            "GetUpdatedNotifications": str(get_updated).lower(),
+        }
+        if fcm_token:
+            params["DevicePushToken"] = fcm_token
+        if contact_description:
+            params["ContactDescription"] = contact_description
+        root = self._authenticated_post("UberSubscribeToPushNotifications", params)
+        return self._parse_push_notification_settings(root)
+
+    def update_push_device_token(self, fcm_token: str) -> PushNotificationSettings:
+        """Refresh this virtual device's FCM push token with Alarm.com."""
+        root = self._authenticated_post(
+            "UberUpdatePushDeviceToken",
+            {
+                "GetUpdatedNotifications": "false",
+                "DevicePushToken": fcm_token,
+            },
+        )
+        return self._parse_push_notification_settings(root)
+
+    def subscribe_notifications(
+        self,
+        *,
+        to_subscribe: list[NotificationSubscription] | None = None,
+        to_unsubscribe: list[NotificationSubscription] | None = None,
+    ) -> None:
+        """Subscribe or unsubscribe this push device from specific Alarm.com rules."""
+        sub_xml = "".join(item.to_xml(subscribed=True) for item in (to_subscribe or []))
+        unsub_xml = "".join(item.to_xml(subscribed=False) for item in (to_unsubscribe or []))
+        self._authenticated_post(
+            "SubscribeToNotifications",
+            {
+                "NotificationSubscriptionsList": f"<nss><nssl>{sub_xml}</nssl></nss>",
+                "NotificationUnsubscriptionsList": f"<nss><nssl>{unsub_xml}</nssl></nss>",
             },
         )
 
