@@ -8,7 +8,7 @@ Headless live-video + 2-way audio bridge for Alarm.com-managed SkyBell doorbells
 
 Legacy Alarm.com SkyBell doorbells (such as the `ADC-VDB105` / `ADC-VDB106`) do not expose live video through Alarm.com's web portal; the mobile app streams them over **SRTP (UDP)** via Alarm.com's Mobile Web Services (MWS) API.
 
-This bridge reproduces that flow cleanly without running the Android app:
+This bridge reproduces that flow cleanly without running the app:
 
 1. Authenticates via Alarm.com MWS (`UberLoginNew`) and caches the session in `data/state.json`.
 2. Calls `GetLiveVideoStream` to allocate an Alarm.com SRTP relay (`AES_CM_128_HMAC_SHA1_80`).
@@ -18,7 +18,7 @@ This bridge reproduces that flow cleanly without running the Android app:
    - **2-way Talkback Audio:** Accepts raw `PCML/8000` (`S16LE` 8 kHz mono) from `go2rtc`'s on-demand backchannel (`skybell talk`), packetizes as 20 ms RTP L16 (`oassrc`), encrypts via `srtpenc`, and transmits on the shared UDP `5006` socket
 4. Outputs MPEG-TS to `stdout` for **`go2rtc`** on demand, and always calls `EndLiveStream` on disconnect so the relay session closes cleanly.
 
-> **Note:** Streams are strictly **on-demand** (started when you open the camera in Home Assistant and stopped when you close it). Do not configure 24/7 continuous recording against SkyBell cloud relays.
+> **Note:** Streams are strictly **on-demand** (started when you open the camera in Home Assistant and stopped when you close it). Do not configure 24/7 continuous recording against SkyBell cloud relays. Likely against their policy.
 
 ---
 
@@ -79,7 +79,7 @@ Open `http://<linux-host>:1984` in a browser and click **stream** next to `skybe
    rtsp://<linux-host>:8554/skybell_doorbell
    ```
 3. Leave Still Image URL blank (or point to `http://<linux-host>:1984/api/frame.jpeg?src=skybell_doorbell`), RTSP transport protocol = `TCP`.
-4. Leave **"Preload stream"** **UNCHECKED** so the doorbell only streams on demand when viewed!
+4. Leave **"Preload stream"** **UNCHECKED** so the doorbell only streams on demand when viewed! Continuous streaming is technically possible, but likely against ADC policy.
 
 ### Option B — Low-Latency WebRTC Card (recommended for live viewing + audio)
 If you use Home Assistant's built-in `go2rtc` integration or the HACS `WebRTC Camera` card, point it at:
