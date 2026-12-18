@@ -884,8 +884,16 @@ def _run_with_gi(
         signal.signal(signal.SIGPIPE, _sig_handler)
 
     if max_duration_seconds is not None and max_duration_seconds > 0:
+        def _on_max_duration() -> bool:
+            log.info(
+                "Reached max stream session cap (%.0fs); closing stream cleanly to protect doorbell thermals.",
+                max_duration_seconds,
+            )
+            stop_loop(0)
+            return False
+
         GLib.timeout_add(  # type: ignore[attr-defined]
-            int(max_duration_seconds * 1000), lambda: (stop_loop(0), False)[1]
+            int(max_duration_seconds * 1000), _on_max_duration
         )
 
     pipeline_active = threading.Event()
@@ -1152,6 +1160,10 @@ def _run_with_gst_launch(
         try:
             return proc.wait(timeout=max_duration_seconds)
         except subprocess.TimeoutExpired:
+            log.info(
+                "Reached max stream session cap (%.0fs); closing stream cleanly to protect doorbell thermals.",
+                max_duration_seconds or 0.0,
+            )
             proc.terminate()
             try:
                 proc.wait(timeout=5)
