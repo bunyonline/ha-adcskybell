@@ -1,0 +1,17 @@
+services:
+  skybell-go2rtc:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: skybell-go2rtc
+    restart: unless-stopped
+    # Host networking is strongly recommended so UDP 5004-5007 NAT hole-punching
+    # preserves source ports cleanly with Alarm.com's SRTP relay.
+    network_mode: host
+    env_file:
+      - ../.env
+    environment:
+      - SKYBELL_STATE_FILE=/data/state.json
+    volumes:
+      - ../data:/data
+      - ./go2rtc.yaml:/config/go2rtc.yaml:ro

@@ -1,0 +1,43 @@
+api:
+  listen: ":1984"
+  # Dashboard cards served from another origin (for example Home Assistant on a different
+  # host or port) open a WebSocket to this API. Set SKYBELL_API_ORIGIN="*" in .env to allow
+  # that; leave it unset to accept same-origin WebSocket connections only.
+  origin: "${SKYBELL_API_ORIGIN:}"
+
+rtsp:
+  listen: ":8554"
+
+webrtc:
+  listen: ":8555"
+  # Address browsers use to reach WebRTC media (needed for the microphone / talkback).
+  # Set SKYBELL_WEBRTC_CANDIDATE in .env to "<reachable-host-ip>:8555" when go2rtc sits
+  # behind a container or port forward; the default asks a STUN server for the public IP.
+  candidates:
+    - "${SKYBELL_WEBRTC_CANDIDATE:stun:8555}"
+
+streams:
+  # On-demand SkyBell live stream (H.264 passthrough + 2-way SRTP audio via GStreamer).
+  # go2rtc spawns `skybell stream` only when a viewer opens the stream and sends SIGTERM
+  # (which calls Alarm.com EndLiveStream) shortly after the last viewer disconnects.
+  # The second source (`skybell talk`) is spawned only while a viewer enables their
+  # microphone; go2rtc natively converts browser mic audio to raw PCML/8000 (S16LE 8 kHz
+  # mono) and pipes it into the running stream's SRTP audio TX via the local Unix socket.
+  # `--talk-keepalive-silence` sends silent audio to the doorbell for the whole session, so
+  # the Alarm.com relay sees two-way traffic even when nobody is talking (keeps video steady).
+  skybell_doorbell:
+    - "exec:python3 -m skybell stream --backchannel-sock /tmp/skybell-talk.sock --talk-keepalive-silence#backchannel=0"
+    - "exec:python3 -m skybell talk --sock /tmp/skybell-talk.sock#backchannel=1#format=pcm#audio=PCML/8000"
+
+  # WebRTC-friendly alias that copies H.264 video, transcodes listen-in AAC -> Opus,
+  # and exposes the same on-demand 2-way audio backchannel for Home Assistant WebRTC cards.
+  skybell_doorbell_webrtc:
+    - "ffmpeg:rtsp://127.0.0.1:8554/skybell_doorbell#video=copy#audio=opus"
+    - "exec:python3 -m skybell talk --sock /tmp/skybell-talk.sock#backchannel=1#format=pcm#audio=PCML/8000"
+
+  # Speaker target: plays an audio file or a live audio stream on the doorbell speaker
+  # through go2rtc's play API (see "Playing Audio Through the Doorbell Speaker" in README.md).
+  # It only has the talk source, so go2rtc starts nothing but `skybell talk` for it; the
+  # audio is heard while a live session (a viewer of skybell_doorbell) is open.
+  skybell_doorbell_speaker:
+    - "exec:python3 -m skybell talk --sock /tmp/skybell-talk.sock#backchannel=1#format=pcm#audio=PCML/8000"
