@@ -306,10 +306,10 @@ SKYBELL_MQTT_PASSWORD=your_mqtt_pass
 # Replace the last segment with a random secret string of your choice!
 SKYBELL_WEBHOOK_URL=http://127.0.0.1:8123/api/webhook/skybell_replace_with_random_secret
 
-# Option C — Motion/press stream pre-warming (optional, recommended)
-# Keeps go2rtc's `skybell_doorbell` stream warm until 65s after the last motion/press,
-# preventing camera lockouts when multiple clients open/close the feed during motion.
-SKYBELL_PREWARM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
+# Option C — Motion/press stream pre-warming (optional)
+# Keeps go2rtc's `skybell_doorbell` stream warm until 65s after the last motion/press.
+# Note: requires an adequate doorbell power supply; disable if the doorbell crashes/resets.
+# SKYBELL_PREWARM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
 # SKYBELL_PREWARM_SECONDS=65
 # SKYBELL_PREWARM_MAX_SECONDS=300
 # SKYBELL_PREWARM_EVENTS=motion,press
@@ -464,11 +464,11 @@ Verify `binary_sensor.front_doorbell_button` turns `on` in Home Assistant **Deve
 
 ---
 
-### Option C — Motion/Press Stream Pre-Warming (Prevent Rapid-Churn Lockouts)
+### Option C — Motion/Press Stream Pre-Warming (Optional)
 
-Legacy SkyBell doorbells need a few seconds to settle after closing a cloud SRTP session before accepting a new one. If multiple Home Assistant clients open and close the camera (or fetch notification snapshots) during a busy motion event, the doorbell can temporarily reject new stream requests until it finishes settling.
+Legacy SkyBell doorbells need a few seconds to settle after closing a cloud SRTP session before accepting a new one. Pre-warm Stream (`SKYBELL_PREWARM_URL`) improves stream connection times and reduces connection churn between the doorbell and Alarm.com's MWS cloud service during busy motion events (and does **not** block Alarm.com cloud clip recordings).
 
-Enabling stream pre-warming in `skybell-events` keeps a single shared `go2rtc` stream open for the duration of the motion/press window (and does **not** block Alarm.com cloud clip recordings):
+> **Warning — Power Supply Stability:** Pre-warm Stream and Persistent Stream improve connection times and reduce churn with Alarm.com's cloud, **however** they may cause instability if your doorbell's power supply (transformer or aging internal battery) is not adequate, and can cause the doorbell to crash or reset (entering pairing mode). If you experience any instability, **turn both features OFF** (comment out `SKYBELL_PREWARM_URL` and set `SKYBELL_PERSISTENT_STREAM=false`). Instant button-press and motion notifications (including the 65 s motion clear window) continue working identically with both disabled.
 
 1. Add `SKYBELL_PREWARM_URL` to `.env` (update `:1984` if you changed `go2rtc`'s `api.listen` port in Section 4):
    ```env
@@ -504,9 +504,9 @@ INFO skybell.prewarm: Motion/press pre-warm window cleared after 115s; released 
 
 ### Option D — Persistent 24/7 Stream Mode (Opt-In)
 
-If your SkyBell doorbell or doorbell transformer experiences voltage drops, reboots, or lockouts whenever streams are repeatedly opened and closed (and motion-only pre-warming isn't enough), you can opt in to keeping the stream open continuously inside `skybell-go2rtc`—works with or without `skybell-events`:
+Persistent Stream (`SKYBELL_PERSISTENT_STREAM=true`) keeps the `skybell_doorbell` stream open continuously inside `skybell-go2rtc` (works with or without `skybell-events`), eliminating connection startup delay and open/close churn with Alarm.com's MWS cloud.
 
-> **Warning:** Keeping a 24/7 stream open against Alarm.com's cloud relay uses continuous bandwidth/power, may increase doorbell heat or battery wear, and is likely against Alarm.com's terms of service. It is **disabled by default**; enable it at your own discretion.
+> **Warning — Power Stability & Cloud Policy:** Pre-warm Stream and Persistent Stream may cause instability if your doorbell's power supply is not adequate, and can cause the doorbell to crash or reset (entering pairing mode). Keeping a 24/7 stream open also uses continuous bandwidth/power, may increase doorbell heat or battery wear, and is likely against Alarm.com's terms of service. It is **disabled by default**—if you experience any instability, turn both `SKYBELL_PERSISTENT_STREAM` and `SKYBELL_PREWARM_URL` **OFF**.
 
 1. Add to `.env`:
    ```env
@@ -615,3 +615,4 @@ Your `.env` and `data/state.json` are preserved across rebuilds.
 | `MQTT broker refused connection (CONNACK rc=4/5)` | Wrong MQTT username/password (`SKYBELL_MQTT_USERNAME` / `SKYBELL_MQTT_PASSWORD`) or ACL restriction on your Mosquitto broker. |
 | Webhook `POST` fails or HA sensor stays `unknown` | 1) Confirm Home Assistant was restarted after adding the `template:` block. 2) Ensure `webhook_id` in `configuration.yaml` matches `SKYBELL_WEBHOOK_URL` exactly. 3) If HA runs in bridge Docker networking, use your host LAN IP instead of `127.0.0.1` and ensure `local_only: true` accepts the Docker subnet (or omit `local_only` if behind a local proxy). |
 | `Pre-warm stream interrupted` in `skybell-events` logs | 1) Verify `skybell-go2rtc` is running and reachable at `SKYBELL_PREWARM_URL` (update `:1984` if you changed `go2rtc`'s API port). 2) A single transient failure right after a prior viewer closed the stream is normal while the SkyBell settles; `skybell-events` retries automatically after 5 s. |
+| Doorbell crashes, reboots, or resets into pairing mode | Pre-warm Stream (`SKYBELL_PREWARM_URL`) and Persistent Stream (`SKYBELL_PERSISTENT_STREAM=true`) increase power draw and can cause brownouts/resets if the doorbell transformer or internal battery is inadequate. Turn both features **OFF** in `.env` and restart the containers—instant motion/button notifications will continue working unchanged. |

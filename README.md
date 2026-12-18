@@ -52,7 +52,7 @@ Variables in `.env`:
 - `ALARM_TWO_FACTOR_ID` (optional) — only needed if your account has 2FA enabled (copy the `twoFactorAuthenticationId` cookie from a trusted browser login)
 - `SKYBELL_WEBRTC_CANDIDATE` (optional) — `<host-ip>:8555` that browsers can reach, for WebRTC / two-way audio when the bridge runs behind a container or port forward
 - `SKYBELL_API_ORIGIN` (optional) — allowed WebSocket origin for cross-origin dashboard cards (e.g. `https://ha.example.ts.net` or `*`)
-- `SKYBELL_PERSISTENT_STREAM` (optional, default `false`) — set to `true` to hold `skybell_doorbell` open 24/7 inside `skybell-go2rtc` (opt-in workaround for doorbells that brown out or destabilize during repeated stream open/close cycles; see [DEPLOY.md](DEPLOY.md))
+- `SKYBELL_PERSISTENT_STREAM` (optional, default `false`) — set to `true` to hold `skybell_doorbell` open 24/7 inside `skybell-go2rtc` (opt-in; see the power-supply stability note below and in [DEPLOY.md](DEPLOY.md))
 
 ### 2. Start the Container
 
@@ -144,6 +144,8 @@ Run the optional `skybell-events` service to expose doorbell button presses and 
    ```
 
 The bridge registers itself as a separate named device (`Home Assistant SkyBell`) in Alarm.com—it does **not** disturb your phone's notifications. See **[DEPLOY.md](DEPLOY.md)** for Home Assistant MQTT entity details and Webhook `template:` binary sensor YAML.
+
+> **Power Supply & Stability Note (`SKYBELL_PREWARM_URL` / `SKYBELL_PERSISTENT_STREAM`):** Pre-warm Stream and Persistent Stream improve stream connection times and reduce connection churn between the doorbell and Alarm.com's MWS cloud service. However, they may cause instability if the doorbell's power supply (transformer or aging internal battery) is not adequate, and can cause the doorbell to crash or reset into pairing mode. If you experience any instability, turning both features **OFF** (comment out `SKYBELL_PREWARM_URL` and set `SKYBELL_PERSISTENT_STREAM=false`) should resolve it—your instant motion and button-press notifications will continue working unchanged.
 
 ---
 
