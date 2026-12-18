@@ -15,3 +15,22 @@ services:
     volumes:
       - ../data:/data
       - ./go2rtc.yaml:/config/go2rtc.yaml:ro
+
+  # Optional instant doorbell push notification -> Home Assistant sensor daemon.
+  # Enable with: docker compose -f docker/docker-compose.yml --profile events up -d
+  skybell-events:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: skybell-events
+    profiles:
+      - events
+    restart: unless-stopped
+    network_mode: host
+    entrypoint: ["python3", "-m", "skybell", "events"]
+    env_file:
+      - ../.env
+    environment:
+      - SKYBELL_STATE_FILE=/data/state.json
+    volumes:
+      - ../data:/data

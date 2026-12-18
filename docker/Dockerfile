@@ -25,7 +25,8 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY skybell ./skybell
 COPY docker/go2rtc.yaml /config/go2rtc.yaml
+COPY docker/entrypoint.sh /app/docker/entrypoint.sh
 
-RUN mkdir -p /data
+RUN chmod +x /app/docker/entrypoint.sh && mkdir -p /data
 
-ENTRYPOINT ["go2rtc", "-config", "/config/go2rtc.yaml"]
+ENTRYPOINT ["/app/docker/entrypoint.sh"]

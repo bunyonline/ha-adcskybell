@@ -32,10 +32,10 @@ Secrets and session state are gitignored (`*.apkm`, `*.apk`, `.env`, `data/`).
 Alarm.com's MWS API requires a client identifier (`Haiku`) bundled in the Android app. Because this repository does not redistribute Alarm.com's proprietary string, extract it once from an official `com.alarm.alarmmobile.android` `.apk` or `.apkm` bundle using the built-in Python stdlib helper (no Java or extra dependencies needed):
 
 ```bash
-python3 -m skybell extract-haiku path/to/com.alarm.alarmmobile.android.apkm
+python3 -m skybell extract-haiku path/to/com.alarm.alarmmobile.android.apkm --save
 ```
 
-This prints `ALARM_HAIKU=...` ready to paste into `.env`. *(You can also pass `--save` to write it directly into `data/state.json` without printing it, or delete the `.apkm` file afterward.)*
+`--save` writes both `ALARM_HAIKU` and Alarm.com's Firebase FCM config directly into `data/state.json` (required if you also want instant doorbell push notifications in Section 8). If you only want `ALARM_HAIKU` printed for `.env`, omit `--save`. You can delete the `.apkm` file afterward.
 
 ### Step 2 — Create `.env`
 
@@ -53,6 +53,7 @@ Set:
 - `ALARM_TWO_FACTOR_ID` — only required if 2FA is enabled on your account (see [2FA Setup](#two-factor-authentication-if-enabled))
 - `SKYBELL_WEBRTC_CANDIDATE` — optional; set to `<reachable-host-ip>:8555` (e.g. your LAN or Tailscale IP) when browsers cannot reach the default STUN-resolved candidate for WebRTC media/talkback. Leave commented out (not blank) to keep the default `stun:8555`.
 - `SKYBELL_API_ORIGIN` — optional; set to your Home Assistant origin (e.g. `https://<hostname>.<tailnet>.ts.net`) or `*` if a dashboard card served from another host/port opens a WebSocket directly to `go2rtc`'s `:1984` API. Leave unset for same-origin only.
+- `SKYBELL_PERSISTENT_STREAM` — optional (`false` by default); set to `true` to hold `skybell_doorbell` open 24/7 inside `skybell-go2rtc` (see [Persistent 24/7 Stream Mode](#option-d--persistent-247-stream-mode-opt-in)).
 
 #### Two-Factor Authentication (if enabled)
 If `login` reports `lr=9` (2FA required):
@@ -164,7 +165,7 @@ docker compose -f docker/docker-compose.yml logs -f --tail=50
    ```bash
    docker exec skybell-go2rtc python3 -m skybell talk --test-tone --tone-duration 2
    ```
-   You should hear a clean 440 Hz tone from the SkyBell's speaker. If the speaker stays silent, check the 2-way audio troubleshooting notes in Section 10 (e.g., `--talk-keepalive-silence` or `--talk-gain`).
+   You should hear a clean 440 Hz tone from the SkyBell's speaker. If the speaker stays silent, check the 2-way audio troubleshooting notes in Section 11 (e.g., `--talk-keepalive-silence` or `--talk-gain`).
 
 ---
 
@@ -251,7 +252,315 @@ Open Home Assistant via `https://<hostname>.<tailnet>.ts.net`, tap the live stre
 
 ---
 
-## 8. Multiple SkyBell Doorbells
+## 8. Instant Doorbell Push Notifications → Home Assistant Sensors (Optional)
+
+The optional `skybell-events` sidecar gives you real-time Home Assistant `binary_sensor` and `event` entities for **doorbell button presses** and **doorbell motion** (~0.25–1 s latency, zero MWS polling).
+
+How it works:
+- Uses Alarm.com’s Firebase config (extracted from your `.apkm`/`.apk`) to register a separate headless Android FCM device (`Home Assistant SkyBell`) via Alarm.com MWS (`UberSubscribeToPushNotifications`).
+- Holds open a lightweight persistent TLS connection to Google’s Mobile Connection Server (`mtalk.google.com:5228`) using Python’s standard library only.
+- Publishes incoming pushes to Home Assistant via **MQTT Discovery**, a **Home Assistant Webhook**, or **both** simultaneously.
+- Because the bridge registers under its own `MobileDeviceUid` and name, it appears as an additional recipient in Alarm.com and **does not disturb your phone’s notifications**.
+
+### Prerequisites
+1. **Alarm.com / Telus notification rule enabled:** In the Alarm.com or Telus SmartHome app under **Notifications**, make sure you have a **Doorbell Call** (button push) notification rule—and optionally a **Doorbell Motion** rule—enabled on your account.
+2. **Session logged in:** Make sure you have already run `python3 -m skybell login` so `data/state.json` contains a valid Alarm.com session.
+3. **Only run one `skybell-events` instance per `state.json`:** Running two listeners with the same `android_id` simultaneously will cause Google MCS to disconnect them in a loop.
+
+---
+
+### Step 1 — Extract Firebase FCM Config into `data/state.json`
+
+If you didn’t pass `--save` in Section 3, run it once against your `.apkm`/`.apk` bundle:
+
+```bash
+python3 -m skybell extract-haiku path/to/com.alarm.alarmmobile.android.apkm --save
+```
+
+This writes both `ALARM_HAIKU` and the Firebase config (`api_key`, `app_id`, `gcm_sender_id`, `project_id`, `cert_sha1`) into `data/state.json` with `0600` permissions.
+
+---
+
+### Step 2 — Configure MQTT Discovery and/or Webhook in `.env`
+
+Edit `.env` and enable whichever delivery method(s) you want:
+
+```env
+# Friendly device name shown in Alarm.com's push recipients list
+SKYBELL_PUSH_DEVICE_NAME=Home Assistant SkyBell
+
+# Auto-subscribe rule mode: doorbell (default), all, or none
+SKYBELL_PUSH_SUBSCRIBE=doorbell
+
+# Option A — MQTT Discovery (recommended if you already run Mosquitto / MQTT in HA)
+SKYBELL_MQTT_URL=mqtt://127.0.0.1:1883
+SKYBELL_MQTT_USERNAME=your_mqtt_user
+SKYBELL_MQTT_PASSWORD=your_mqtt_pass
+# Optional overrides:
+# SKYBELL_MQTT_DISCOVERY_PREFIX=homeassistant
+# SKYBELL_MQTT_BASE_TOPIC=skybell
+# SKYBELL_BUTTON_RESET_SECONDS=5
+# SKYBELL_MOTION_RESET_SECONDS=65
+
+# Option B — Home Assistant Webhook (no MQTT broker required)
+# Replace the last segment with a random secret string of your choice!
+SKYBELL_WEBHOOK_URL=http://127.0.0.1:8123/api/webhook/skybell_replace_with_random_secret
+
+# Option C — Motion/press stream pre-warming (optional, recommended)
+# Keeps go2rtc's `skybell_doorbell` stream warm until 65s after the last motion/press,
+# preventing camera lockouts when multiple clients open/close the feed during motion.
+SKYBELL_PREWARM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
+# SKYBELL_PREWARM_SECONDS=65
+# SKYBELL_PREWARM_MAX_SECONDS=300
+# SKYBELL_PREWARM_EVENTS=motion,press
+```
+
+> **Networking tip:** `skybell-events` uses `network_mode: host`. If Home Assistant or Mosquitto runs on another host (or is bound to your host's LAN IP rather than loopback), use that host's LAN IP instead of `127.0.0.1`. For TLS MQTT brokers, use `mqtts://host:8883`.
+
+---
+
+### Step 3 — Start & Verify `skybell-events`
+
+Build and start the sidecar (pass `--profile events` whenever starting or updating with `skybell-events`, since `docker compose -f docker/docker-compose.yml` defaults its project `.env` lookup to `docker/.env` rather than the repo-root `.env`):
+
+```bash
+docker compose -f docker/docker-compose.yml --profile events up -d --build
+docker logs -f skybell-events
+```
+
+On first launch you should see:
+```text
+INFO skybell.cli: Registering new headless Android FCM device with Google...
+INFO skybell.cli: Registered FCM device cleanly (state saved to /data/state.json)
+INFO skybell.cli: Registering push device 'Home Assistant SkyBell' with Alarm.com...
+INFO skybell.cli: Subscribing bridge push device to Alarm.com rule(s): Doorbell Call Notification
+INFO skybell.fcm: Connected to Google MCS (mtalk.google.com:5228, ver=41); waiting for Alarm.com pushes...
+```
+
+Verify your Alarm.com push subscriptions at any time:
+
+```bash
+docker exec skybell-events python3 -m skybell notifications
+```
+
+Confirm `Push enabled for this bridge device: True` and that your Doorbell Call rule (`type=43`) is marked `[x]`.
+
+*(If you want to inspect raw FCM payloads while pressing your doorbell, stop `skybell-events` briefly and run `docker compose -f docker/docker-compose.yml --profile events run --rm --entrypoint python3 skybell-events -m skybell -v events --print-raw`.)*
+
+---
+
+### Option A — Home Assistant Setup with MQTT Discovery
+
+No Home Assistant YAML is required—as soon as `skybell-events` connects to your MQTT broker, Home Assistant’s built-in **MQTT** integration automatically discovers your doorbell under **Settings → Devices & Services → MQTT → Devices**.
+
+#### Entities created per doorbell
+| Entity | Type / Class | Behavior |
+|---|---|---|
+| `binary_sensor.<doorbell>_doorbell` | `binary_sensor` (`mdi:doorbell`) | Turns `ON` immediately on button press; auto-resets to `OFF` after `SKYBELL_BUTTON_RESET_SECONDS` (default `5` s). Includes `event`, `device_id`, `subject`, `body`, `event_date`, `received_at` attributes. |
+| `binary_sensor.<doorbell>_motion` | `binary_sensor` (`device_class: motion`) | Turns `ON` immediately on doorbell motion push; auto-resets to `OFF` after `SKYBELL_MOTION_RESET_SECONDS` (default `65` s to bridge SkyBell's ~50 s re-trigger cooldown). |
+| `event.<doorbell>_doorbell_event` | `event` (`device_class: doorbell`) | Fires native HA event types `press`, `motion`, or `other` with full event payload attributes. |
+
+#### MQTT topics published (default `SKYBELL_MQTT_BASE_TOPIC=skybell`)
+- `homeassistant/binary_sensor/adc_skybell_<device_id>/button/config` (retained)
+- `homeassistant/binary_sensor/adc_skybell_<device_id>/motion/config` (retained)
+- `homeassistant/event/adc_skybell_<device_id>/doorbell/config` (retained)
+- `skybell/status` — `online` / `offline` (LWT retained)
+- `skybell/<device_id>/button/state` & `skybell/<device_id>/button/attributes`
+- `skybell/<device_id>/motion/state` & `skybell/<device_id>/motion/attributes`
+- `skybell/<device_id>/event` — JSON event payload
+
+---
+
+### Option B — Home Assistant Setup with Webhook (No MQTT Broker)
+
+When `SKYBELL_WEBHOOK_URL` is set, `skybell-events` sends an HTTP `POST` with JSON like:
+
+```json
+{
+  "event": "press",
+  "device_id": 2050,
+  "device_type": 11,
+  "device_name": "Doorbell",
+  "event_type_id": 136,
+  "event_sub_type_id": -1,
+  "push_type": 1,
+  "doorbell_call_id": "",
+  "subject": "Doorbell Button Push",
+  "body": "Home: The button on Doorbell was pushed.",
+  "event_date": "2026-01-15T12:00:00.250Z",
+  "event_guid": "",
+  "image_url": "",
+  "received_at": "2026-01-15T12:00:00.500000+00:00"
+}
+```
+
+#### 1. Add trigger-based `binary_sensor` entities to Home Assistant's `configuration.yaml`
+
+Make sure `webhook_id` matches the last path segment of `SKYBELL_WEBHOOK_URL` in `.env`, then restart Home Assistant:
+
+Each sensor has its own block with a condition on the event type. Do not merge them into one block: every webhook event would then re-evaluate both sensors, so a button press would switch the motion sensor off early (and the reverse).
+
+```yaml
+template:
+  # One block per sensor, both listening on the same webhook. The condition makes each
+  # block ignore the other event, so a press does not reset the motion sensor (or vice versa).
+  - triggers:
+      - trigger: webhook
+        webhook_id: skybell_replace_with_random_secret
+        allowed_methods:
+          - POST
+        local_only: true
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.json.event == 'press' }}"
+    binary_sensor:
+      - name: "Front Doorbell Button"
+        unique_id: skybell_doorbell_button_webhook
+        icon: mdi:doorbell
+        auto_off: "00:00:05"
+        state: "on"
+        attributes:
+          device_id: "{{ trigger.json.device_id }}"
+          device_name: "{{ trigger.json.device_name }}"
+          doorbell_call_id: "{{ trigger.json.doorbell_call_id }}"
+          subject: "{{ trigger.json.subject }}"
+          body: "{{ trigger.json.body }}"
+          event_date: "{{ trigger.json.event_date }}"
+          received_at: "{{ trigger.json.received_at }}"
+
+  - triggers:
+      - trigger: webhook
+        webhook_id: skybell_replace_with_random_secret
+        allowed_methods:
+          - POST
+        local_only: true
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.json.event == 'motion' }}"
+    binary_sensor:
+      - name: "Front Doorbell Motion"
+        unique_id: skybell_doorbell_motion_webhook
+        device_class: motion
+        auto_off: "00:01:05"
+        state: "on"
+        attributes:
+          device_id: "{{ trigger.json.device_id }}"
+          device_name: "{{ trigger.json.device_name }}"
+          subject: "{{ trigger.json.subject }}"
+          body: "{{ trigger.json.body }}"
+          event_date: "{{ trigger.json.event_date }}"
+          received_at: "{{ trigger.json.received_at }}"
+```
+
+#### 2. Test your webhook without walking outside
+
+```bash
+curl -X POST http://127.0.0.1:8123/api/webhook/skybell_replace_with_random_secret \
+  -H "Content-Type: application/json" \
+  -d '{"event":"press","device_id":2050,"device_name":"Doorbell","subject":"Test","body":"Test press","received_at":"now"}'
+```
+
+Verify `binary_sensor.front_doorbell_button` turns `on` in Home Assistant **Developer Tools → States** and resets to `off` after 5 seconds.
+
+---
+
+### Option C — Motion/Press Stream Pre-Warming (Prevent Rapid-Churn Lockouts)
+
+Legacy SkyBell doorbells need a few seconds to settle after closing a cloud SRTP session before accepting a new one. If multiple Home Assistant clients open and close the camera (or fetch notification snapshots) during a busy motion event, the doorbell can temporarily reject new stream requests until it finishes settling.
+
+Enabling stream pre-warming in `skybell-events` keeps a single shared `go2rtc` stream open for the duration of the motion/press window (and does **not** block Alarm.com cloud clip recordings):
+
+1. Add `SKYBELL_PREWARM_URL` to `.env` (update `:1984` if you changed `go2rtc`'s `api.listen` port in Section 4):
+   ```env
+   SKYBELL_PREWARM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
+   # Optional overrides:
+   # SKYBELL_PREWARM_SECONDS=65       # Hold duration after last event (defaults to SKYBELL_MOTION_RESET_SECONDS = 65s)
+   # SKYBELL_PREWARM_MAX_SECONDS=300  # Max continuous session safety cap in seconds (0 disables cap)
+   # SKYBELL_PREWARM_EVENTS=motion,press
+   ```
+2. Rebuild and restart both containers:
+   ```bash
+   docker compose -f docker/docker-compose.yml --profile events up -d --build
+   docker logs -f skybell-events
+   ```
+
+#### How it behaves
+- **Immediate wake:** On `motion` or `press`, `skybell-events` opens a lightweight background HTTP consumer to `go2rtc`’s `/api/stream.mp4?src=skybell_doorbell` (zero video/audio transcoding; keeps `skybell stream --talk-keepalive-silence` alive).
+- **Sliding 65 s clear window:** Every new motion/press re-trigger extends the hold timer by `SKYBELL_PREWARM_SECONDS` (default `65` s to bridge SkyBell’s ~50 s re-trigger cooldown) on the **same single connection** with zero teardown/restart churn.
+- **Seamless release & handoff:** Once 65 s pass with no new motion/press (or `SKYBELL_PREWARM_MAX_SECONDS`, default `300` s, is reached), `skybell-events` closes its background consumer. If nobody else is viewing, `go2rtc` cleanly stops `skybell stream` (`EndLiveStream`); if a human viewer is still watching, `go2rtc` keeps the stream alive uninterrupted until the last viewer leaves.
+- **Settling retry:** If the doorbell was still settling from an earlier close, `skybell-events` waits `5` s before retrying instead of hammering Alarm.com.
+- **Bonus:** Tapping a doorbell notification opens live video nearly instantaneously, and `skybell_doorbell_speaker` automations work immediately on motion/press without needing a live viewer open.
+
+#### Expected logs in `docker logs -f skybell-events`
+```text
+INFO skybell.cli: Stream pre-warming enabled -> http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell (events=motion,press, hold=65s, max=300s)
+INFO skybell.prewarm: Pre-warming go2rtc stream on motion event (holding for 65s)
+INFO skybell.prewarm: Pre-warm connected to go2rtc (http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell)
+INFO skybell.prewarm: Extended go2rtc pre-warm window on motion event (65s remaining)
+INFO skybell.prewarm: Motion/press pre-warm window cleared after 115s; released go2rtc stream
+```
+
+---
+
+### Option D — Persistent 24/7 Stream Mode (Opt-In)
+
+If your SkyBell doorbell or doorbell transformer experiences voltage drops, reboots, or lockouts whenever streams are repeatedly opened and closed (and motion-only pre-warming isn't enough), you can opt in to keeping the stream open continuously inside `skybell-go2rtc`—works with or without `skybell-events`:
+
+> **Warning:** Keeping a 24/7 stream open against Alarm.com's cloud relay uses continuous bandwidth/power, may increase doorbell heat or battery wear, and is likely against Alarm.com's terms of service. It is **disabled by default**; enable it at your own discretion.
+
+1. Add to `.env`:
+   ```env
+   SKYBELL_PERSISTENT_STREAM=true
+   # Optional overrides (only needed if you changed go2rtc's :1984 port or stream name):
+   # SKYBELL_PERSISTENT_STREAM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
+   # SKYBELL_PERSISTENT_RETRY_SECONDS=10
+   # SKYBELL_PERSISTENT_MAX_RETRY_SECONDS=60
+   ```
+2. Rebuild and restart `skybell-go2rtc`:
+   ```bash
+   docker compose -f docker/docker-compose.yml up -d --build
+   docker logs -f skybell-go2rtc
+   ```
+
+How it works:
+- When `SKYBELL_PERSISTENT_STREAM=true`, the container entrypoint launches `python3 -m skybell keepalive` alongside `go2rtc` to hold a single lightweight HTTP consumer open on `skybell_doorbell` (zero video/audio transcoding).
+- If the doorbell or Alarm.com's relay drops the connection, it reconnects with exponential backoff (`10 s → 20 s → 40 s → 60 s`, resetting back to `10 s` once a stream stays healthy for >60 s) so it never hammers an offline doorbell.
+- On `docker stop` / container shutdown, it disconnects cleanly so `go2rtc` sends `EndLiveStream`.
+- If you also run `skybell-events`, it automatically skips redundant motion pre-warming while `SKYBELL_PERSISTENT_STREAM=true`.
+- To return to on-demand streaming, set `SKYBELL_PERSISTENT_STREAM=false` (or remove the line) and restart the container.
+
+---
+
+### Example Home Assistant Automation (Mobile Notification + Camera Jump)
+
+Works identically whether your `binary_sensor` came from MQTT Discovery or the Webhook template:
+
+```yaml
+alias: "Front Doorbell Pressed Notification"
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.doorbell_doorbell   # or binary_sensor.front_doorbell_button
+    to: "on"
+actions:
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "Doorbell"
+      message: "Someone is at the front door."
+      data:
+        tag: skybell_doorbell
+        push:
+          interruption-level: time-sensitive
+        # Opens your dedicated doorbell camera view when tapped:
+        url: /lovelace/doorbell
+        clickAction: /lovelace/doorbell
+mode: single
+```
+
+*(You can also add a `media_player.play_media` or TTS action in the same automation to ring indoor smart speakers when the button is pressed.)*
+
+---
+
+## 9. Multiple SkyBell Doorbells
 
 If you have more than one Alarm.com SkyBell on the same account, assign a unique `--device-id`, `--base-port` (each stream uses 4 UDP ports: `base..base+3`), and `--backchannel-sock` path in [docker/go2rtc.yaml](docker/go2rtc.yaml):
 
@@ -267,7 +576,7 @@ streams:
 
 ---
 
-## 9. Updating
+## 10. Updating
 
 ```bash
 cd ~/alarm-skybell-bridge
@@ -276,11 +585,13 @@ docker compose -f docker/docker-compose.yml build --pull
 docker compose -f docker/docker-compose.yml up -d
 ```
 
+*(If you also run `skybell-events`, include `--profile events` on both commands: `docker compose -f docker/docker-compose.yml --profile events build --pull && docker compose -f docker/docker-compose.yml --profile events up -d`.)*
+
 Your `.env` and `data/state.json` are preserved across rebuilds.
 
 ---
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | Cause & Fix |
 |---|---|
@@ -296,5 +607,11 @@ Your `.env` and `data/state.json` are preserved across rebuilds.
 | Stream cuts off after ~47 seconds when only listening | Keep `--talk-keepalive-silence` enabled on `skybell stream` in `docker/go2rtc.yaml` (enabled by default); Alarm.com's relay expects continuous two-way SRTP audio traffic to hold the session open. |
 | Doorbell speaker is silent during talkback / `--test-tone` | 1) Check `docker logs skybell-go2rtc` for `Enabled 2-way SRTP audio TX` and `Backchannel talker connected`. 2) Ensure `--talk-keepalive-silence` is enabled in `docker/go2rtc.yaml`. 3) Try `--talk-gain 2.0` if output is just very quiet. |
 | Echo / feedback while talking | The `ADC-VDB105` is half-duplex (`sfd=false`). Use press-and-hold (`type: moment`) on Advanced Camera Card, and optionally add `--duck-on-talk` to the `skybell stream` command in `docker/go2rtc.yaml` to mute listen-in audio while speaking. |
-| Port `1984` / `8554` already in use | Change the listen ports in `docker/go2rtc.yaml` (see Section 4) and restart the container. |
+| Port `1984` / `8554` already in use | Change the listen ports in `docker/go2rtc.yaml` (see Section 4), update `SKYBELL_PREWARM_URL` / `SKYBELL_PERSISTENT_STREAM_URL` if enabled, and restart the container. |
 | Need verbose logs | Temporarily change the `exec:` command in `docker/go2rtc.yaml` to `exec:python3 -m skybell -v stream ...` and inspect `docker compose -f docker/docker-compose.yml logs -f`. |
+| `Firebase FCM config is not in state.json yet` | Re-run `python3 -m skybell extract-haiku <alarm.apkm> --save` so both `ALARM_HAIKU` and the Firebase config are saved into `data/state.json`. |
+| `skybell events` connects to Google MCS but no press events arrive | 1) Run `docker exec skybell-events python3 -m skybell notifications` to verify `Push enabled: True` and that your Doorbell Call (`type=43`) rule has `[x]`. 2) In the Alarm.com / Telus app under **Notifications**, confirm a Doorbell Call / Button Push notification rule exists and includes `Home Assistant SkyBell`. 3) Run `skybell -v events --print-raw` while pressing the doorbell to inspect raw FCM fields. |
+| `skybell-events` keeps reconnecting to Google MCS every few seconds | Ensure only **one** `skybell events` process is running with the same `data/state.json` (`android_id`). If you previously ran a manual test on another machine using the same `state.json`, stop it or run once with `--force-reregister`. |
+| `MQTT broker refused connection (CONNACK rc=4/5)` | Wrong MQTT username/password (`SKYBELL_MQTT_USERNAME` / `SKYBELL_MQTT_PASSWORD`) or ACL restriction on your Mosquitto broker. |
+| Webhook `POST` fails or HA sensor stays `unknown` | 1) Confirm Home Assistant was restarted after adding the `template:` block. 2) Ensure `webhook_id` in `configuration.yaml` matches `SKYBELL_WEBHOOK_URL` exactly. 3) If HA runs in bridge Docker networking, use your host LAN IP instead of `127.0.0.1` and ensure `local_only: true` accepts the Docker subnet (or omit `local_only` if behind a local proxy). |
+| `Pre-warm stream interrupted` in `skybell-events` logs | 1) Verify `skybell-go2rtc` is running and reachable at `SKYBELL_PREWARM_URL` (update `:1984` if you changed `go2rtc`'s API port). 2) A single transient failure right after a prior viewer closed the stream is normal while the SkyBell settles; `skybell-events` retries automatically after 5 s. |

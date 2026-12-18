@@ -1,6 +1,6 @@
 # Alarm.com SkyBell → Home Assistant Bridge
 
-Headless live-video + 2-way audio bridge for Alarm.com-managed SkyBell doorbells (including Alarm.com dealer logins such as Telus SmartHome Security; verified on **ADC-VDB105**), designed for **Home Assistant in Linux Docker** via **`go2rtc`**.
+Headless live-video + 2-way audio + instant doorbell push-notification sensor bridge for Alarm.com-managed SkyBell doorbells (including Alarm.com dealer logins such as Telus SmartHome Security; verified on **ADC-VDB105**), designed for **Home Assistant in Linux Docker** via **`go2rtc`**.
 
 > **Disclaimer:** Unofficial community project for personal interoperability using your own authorized Alarm.com account. Not affiliated with or endorsed by Alarm.com, SkyBell, or any security dealer.
 
@@ -17,8 +17,9 @@ This bridge reproduces that flow cleanly without running the app:
    - **Listen-in Audio:** SkyBell's little-endian `S16LE` 8 kHz mono PCM (via GStreamer `rtpL16depay` + `capssetter`), resampled and encoded to AAC
    - **2-way Talkback Audio:** Accepts raw `PCML/8000` (`S16LE` 8 kHz mono) from `go2rtc`'s on-demand backchannel (`skybell talk`), packetizes as 20 ms RTP L16 (`oassrc`), encrypts via `srtpenc`, and transmits on the shared UDP `5006` socket
 4. Outputs MPEG-TS to `stdout` for **`go2rtc`** on demand, and always calls `EndLiveStream` on disconnect so the relay session closes cleanly.
+5. **Optional instant push-notification sensor (`skybell events`):** Registers as a separate headless Android FCM push device via Alarm.com MWS (`UberSubscribeToPushNotifications`), listens over TLS on Google's MCS (`mtalk.google.com:5228`) with zero extra Python dependencies, and publishes doorbell button press / motion events to Home Assistant via **MQTT Discovery** (`binary_sensor` + `event`) and/or a **Home Assistant Webhook**.
 
-> **Note:** Streams are strictly **on-demand** (started when you open the camera in Home Assistant and stopped when you close it). Do not configure 24/7 continuous recording against SkyBell cloud relays. Likely against their policy.
+> **Note:** Streams are **on-demand by default** (started when you open the camera in Home Assistant and stopped when you close it). Continuous 24/7 streaming against SkyBell cloud relays is likely against Alarm.com policy, so keep it off unless you explicitly opt in (`SKYBELL_PERSISTENT_STREAM=true` — see [DEPLOY.md](DEPLOY.md)).
 
 ---
 
@@ -31,8 +32,10 @@ This bridge reproduces that flow cleanly without running the app:
 Alarm.com's MWS API requires a client identifier (`Haiku`) bundled in the official Alarm.com Android app. This repository does not redistribute that string; extract it directly from your own copy of the official Alarm.com Android `.apk` or `.apkm` (Python 3.10+ stdlib only, no Java required):
 
 ```bash
-python3 -m skybell extract-haiku path/to/com.alarm.alarmmobile.android.apkm
+python3 -m skybell extract-haiku path/to/com.alarm.alarmmobile.android.apkm --save
 ```
+
+`--save` writes both `ALARM_HAIKU` and Alarm.com's Firebase FCM config directly into `data/state.json` (needed if you also enable instant doorbell push notifications below; omit `--save` to print `ALARM_HAIKU=...` for `.env` instead).
 
 Copy `.env.example` to `.env` and fill in your values:
 
@@ -44,11 +47,12 @@ chmod 600 .env
 Variables in `.env`:
 - `ALARM_USERNAME` — your Alarm.com (or dealer, e.g. Telus SmartHome) username
 - `ALARM_PASSWORD` — your password
-- `ALARM_HAIKU` — value printed by `python3 -m skybell extract-haiku`
+- `ALARM_HAIKU` — value printed by `python3 -m skybell extract-haiku` (optional if you used `--save` to store it in `data/state.json`)
 - `SKYBELL_DEVICE_ID` (optional) — your doorbell's `DeviceId` (leave blank to auto-select the first doorbell, or set after running `list`)
 - `ALARM_TWO_FACTOR_ID` (optional) — only needed if your account has 2FA enabled (copy the `twoFactorAuthenticationId` cookie from a trusted browser login)
 - `SKYBELL_WEBRTC_CANDIDATE` (optional) — `<host-ip>:8555` that browsers can reach, for WebRTC / two-way audio when the bridge runs behind a container or port forward
 - `SKYBELL_API_ORIGIN` (optional) — allowed WebSocket origin for cross-origin dashboard cards (e.g. `https://ha.example.ts.net` or `*`)
+- `SKYBELL_PERSISTENT_STREAM` (optional, default `false`) — set to `true` to hold `skybell_doorbell` open 24/7 inside `skybell-go2rtc` (opt-in workaround for doorbells that brown out or destabilize during repeated stream open/close cycles; see [DEPLOY.md](DEPLOY.md))
 
 ### 2. Start the Container
 
@@ -92,7 +96,7 @@ If you use Home Assistant's built-in `go2rtc` integration or the HACS `WebRTC Ca
 
 The `skybell_doorbell_speaker` stream accepts any audio source `go2rtc` can read and plays it on
 the doorbell speaker. The doorbell only plays audio during a live session, so a viewer must have
-`skybell_doorbell` (or `skybell_doorbell_webrtc`) open; with no session the call does nothing.
+`skybell_doorbell` (or `skybell_doorbell_webrtc`) open—or have motion pre-warming / `SKYBELL_PERSISTENT_STREAM` active; with no session the call does nothing.
 
 ```bash
 # Audio file inside the container (./data on the host is /data in the container)
@@ -117,17 +121,46 @@ curl -X POST 'http://<linux-host>:1984/api/streams?dst=skybell_doorbell_speaker&
 
 ---
 
+## Instant Doorbell Push Notifications (Home Assistant Sensors)
+
+Run the optional `skybell-events` service to expose doorbell button presses and motion directly as Home Assistant entities (~0.25–1 s latency, zero MWS polling):
+
+1. Extract both `ALARM_HAIKU` and the Firebase FCM config into `data/state.json` from your Alarm.com `.apkm`/`.apk`:
+   ```bash
+   python3 -m skybell extract-haiku path/to/com.alarm.alarmmobile.android.apkm --save
+   ```
+2. Configure **MQTT Discovery**, a **Home Assistant Webhook**, and/or **motion stream pre-warming** in `.env`:
+   ```env
+   # Option A: MQTT Discovery (auto-creates binary_sensor + event entities)
+   SKYBELL_MQTT_URL=mqtt://user:pass@127.0.0.1:1883
+   # Option B: Home Assistant Webhook (no MQTT broker needed)
+   SKYBELL_WEBHOOK_URL=http://127.0.0.1:8123/api/webhook/skybell_doorbell
+   # Optional: Pre-warm & hold live video open while motion/press is active (prevents rapid-churn lockouts)
+   SKYBELL_PREWARM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
+   ```
+3. Start the events sidecar alongside `go2rtc` (pass `--profile events`):
+   ```bash
+   docker compose -f docker/docker-compose.yml --profile events up -d --build
+   ```
+
+The bridge registers itself as a separate named device (`Home Assistant SkyBell`) in Alarm.com—it does **not** disturb your phone's notifications. See **[DEPLOY.md](DEPLOY.md)** for Home Assistant MQTT entity details and Webhook `template:` binary sensor YAML.
+
+---
+
 ## CLI Reference
 
 ```bash
-python3 -m skybell extract-haiku <app.apkm>  # Extract ALARM_HAIKU from an official Android APK/APKM
-python3 -m skybell login                     # Authenticate and save session state
-python3 -m skybell list                      # List doorbell cameras and DeviceIds
-python3 -m skybell probe                     # Test GetLiveVideoStream + EndLiveStream (redacts keys)
-python3 -m skybell stream                    # Stream MPEG-TS (H.264 + AAC) to stdout
+python3 -m skybell extract-haiku <app.apkm> --save  # Extract ALARM_HAIKU + Firebase FCM config into state.json
+python3 -m skybell login                            # Authenticate and save session state
+python3 -m skybell list                             # List doorbell cameras and DeviceIds
+python3 -m skybell probe                            # Test GetLiveVideoStream + EndLiveStream (redacts keys)
+python3 -m skybell stream                           # Stream MPEG-TS (H.264 + AAC) to stdout
 python3 -m skybell stream --backchannel-sock /tmp/skybell-talk.sock  # Enable 2-way talkback socket
-python3 -m skybell talk --test-tone          # Send a 2s 440 Hz test tone to the active stream's speaker
-python3 -m skybell stream --video-only       # Video-only mode
+python3 -m skybell talk --test-tone                 # Send a 2s 440 Hz test tone to the active stream's speaker
+python3 -m skybell notifications                    # List Alarm.com push notification rules & subscription state
+python3 -m skybell events                           # Listen for instant FCM doorbell pushes (MQTT / Webhook / stdout)
+python3 -m skybell keepalive                        # Hold a go2rtc stream open 24/7 (used by SKYBELL_PERSISTENT_STREAM=true)
+python3 -m skybell stream --video-only              # Video-only mode
 python3 -m skybell stream --duration 10 -o test.ts  # Capture a 10-second test clip
 ```
 
