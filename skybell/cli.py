@@ -45,6 +45,13 @@ from .mws import (
 )
 from .prewarm import DEFAULT_PREWARM_URL, PersistentStreamKeeper, StreamPrewarmer
 from .srtp_pipeline import run_srtp_stream
+from .stream_lock import (
+    DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS,
+    DEFAULT_MAX_SESSION_SECONDS,
+    DEFAULT_REOPEN_COOLDOWN_SECONDS,
+    StreamLockTimeoutError,
+    StreamSessionLock,
+)
 
 
 def _default_state_path() -> Path:
@@ -195,7 +202,39 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _thermal_protection_enabled() -> bool:
+    return _env_bool("SKYBELL_THERMAL_PROTECTION", default=True)
+
+
+def _resolve_thermal_seconds(
+    cli_value: float | None,
+    env_name: str,
+    default_seconds: float,
+) -> float:
+    if cli_value is not None:
+        return max(0.0, float(cli_value))
+    if not _thermal_protection_enabled():
+        return 0.0
+    raw = os.environ.get(env_name, "").strip()
+    return max(0.0, float(raw) if raw else default_seconds)
+
+
+def _resolve_max_session_seconds(cli_duration: float | None) -> float | None:
+    val = _resolve_thermal_seconds(
+        cli_duration, "SKYBELL_MAX_SESSION_SECONDS", DEFAULT_MAX_SESSION_SECONDS
+    )
+    return val if val > 0 else None
+
+
+def _resolve_reopen_cooldown_seconds(cli_cooldown: float | None) -> float:
+    if cli_cooldown is not None:
+        return max(0.0, float(cli_cooldown))
+    raw = os.environ.get("SKYBELL_REOPEN_COOLDOWN_SECONDS", "").strip()
+    return max(0.0, float(raw) if raw else DEFAULT_REOPEN_COOLDOWN_SECONDS)
+
+
 def cmd_stream(args: argparse.Namespace) -> int:
+    logger = logging.getLogger(__name__)
     client = _build_client(args)
     device_id = args.device_id
     if device_id is None:
@@ -208,7 +247,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
                 print("No doorbell cameras found.", file=sys.stderr)
                 return 1
             device_id = cameras[0].device_id
-            logging.getLogger(__name__).info(
+            logger.info(
                 "Auto-selected doorbell DeviceId=%d (%s / %s)",
                 device_id,
                 cameras[0].name,
@@ -216,36 +255,59 @@ def cmd_stream(args: argparse.Namespace) -> int:
             )
 
     for_device = LiveVideoDeviceType(args.for_device)
-    stream = client.get_live_video_stream(device_id, for_device=for_device)
+    max_duration = _resolve_max_session_seconds(args.duration)
+    reopen_cooldown = _resolve_reopen_cooldown_seconds(args.reopen_cooldown)
+    raw_lock_timeout = os.environ.get("SKYBELL_LOCK_TIMEOUT_SECONDS", "").strip()
+    lock_timeout = (
+        float(raw_lock_timeout) if raw_lock_timeout else DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS
+    )
 
+    session_lock = StreamSessionLock(
+        device_id,
+        reopen_cooldown_seconds=reopen_cooldown,
+        acquire_timeout_seconds=lock_timeout,
+    )
+    session_lock.acquire()
+    stream_opened = False
     ended = False
 
     def cleanup() -> None:
         nonlocal ended
-        if ended:
+        if ended or not stream_opened:
             return
         ended = True
         try:
             client.end_live_stream(device_id, for_device=for_device)
-            logging.getLogger(__name__).info("Sent EndLiveStream for DeviceId=%d", device_id)
+            logger.info("Sent EndLiveStream for DeviceId=%d", device_id)
         except Exception as exc:  # noqa: BLE001
-            logging.getLogger(__name__).warning("EndLiveStream failed: %s", exc)
-
-    if stream.protocol != StreamProtocol.SRTP or stream.srtp is None:
-        cleanup()
-        print(
-            f"Doorbell returned protocol {stream.protocol.name}, which is not SRTP.",
-            file=sys.stderr,
-        )
-        return 1
-
-    backchannel_sock = (
-        args.backchannel_sock
-        if args.backchannel_sock is not None
-        else os.environ.get("SKYBELL_BACKCHANNEL_SOCK", "").strip() or None
-    )
+            logger.warning("EndLiveStream failed: %s", exc)
+        finally:
+            session_lock.mark_closed()
 
     try:
+        logger.info(
+            "Opening stream for DeviceId=%d (max_session=%s, reopen_cooldown=%.1fs)",
+            device_id,
+            f"{max_duration:.0f}s" if max_duration is not None else "disabled",
+            reopen_cooldown,
+        )
+        stream = client.get_live_video_stream(device_id, for_device=for_device)
+        stream_opened = True
+
+        if stream.protocol != StreamProtocol.SRTP or stream.srtp is None:
+            cleanup()
+            print(
+                f"Doorbell returned protocol {stream.protocol.name}, which is not SRTP.",
+                file=sys.stderr,
+            )
+            return 1
+
+        backchannel_sock = (
+            args.backchannel_sock
+            if args.backchannel_sock is not None
+            else os.environ.get("SKYBELL_BACKCHANNEL_SOCK", "").strip() or None
+        )
+
         return run_srtp_stream(
             stream.srtp,
             enable_audio=not args.video_only,
@@ -254,7 +316,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
             bind_address=args.bind_address,
             output_path=args.output,
             timeout_seconds=args.timeout,
-            max_duration_seconds=args.duration,
+            max_duration_seconds=max_duration,
             backend=args.backend,
             backchannel_sock=backchannel_sock,
             talk_gain=args.talk_gain,
@@ -264,6 +326,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
         )
     finally:
         cleanup()
+        session_lock.release(record_close=stream_opened)
 
 
 def cmd_talk(args: argparse.Namespace) -> int:
@@ -513,10 +576,11 @@ def cmd_events(args: argparse.Namespace) -> int:
             if args.prewarm_seconds is not None
             else (float(raw_prewarm_sec) if raw_prewarm_sec else motion_reset)
         )
-        prewarm_max_seconds = (
-            args.prewarm_max_seconds
-            if args.prewarm_max_seconds is not None
-            else float(os.environ.get("SKYBELL_PREWARM_MAX_SECONDS", "300"))
+        prewarm_max_seconds = _resolve_thermal_seconds(
+            args.prewarm_max_seconds, "SKYBELL_PREWARM_MAX_SECONDS", 180.0
+        )
+        prewarm_cooldown_seconds = _resolve_thermal_seconds(
+            args.prewarm_cooldown_seconds, "SKYBELL_PREWARM_COOLDOWN_SECONDS", 120.0
         )
         raw_events = (
             args.prewarm_events
@@ -528,15 +592,17 @@ def cmd_events(args: argparse.Namespace) -> int:
             prewarm_url,
             hold_seconds=prewarm_seconds,
             max_session_seconds=prewarm_max_seconds,
+            cooldown_seconds=prewarm_cooldown_seconds,
             trigger_events=trigger_events,
             retry_delay_seconds=args.prewarm_retry_seconds,
         )
         logger.info(
-            "Stream pre-warming enabled -> %s (events=%s, hold=%.0fs, max=%.0fs)",
+            "Stream pre-warming enabled -> %s (events=%s, hold=%.0fs, max=%.0fs, cooldown=%.0fs)",
             prewarmer.safe_url,
             ",".join(sorted(prewarmer.trigger_events)),
             prewarmer.hold_seconds,
             prewarmer.max_session_seconds,
+            prewarmer.cooldown_seconds,
         )
 
     if mqtt_pub is None and webhook_pub is None and prewarmer is None:
@@ -613,15 +679,21 @@ def cmd_keepalive(args: argparse.Namespace) -> int:
         if args.max_retry_seconds is not None
         else float(os.environ.get("SKYBELL_PERSISTENT_MAX_RETRY_SECONDS", "60"))
     )
+    cooldown_seconds = _resolve_thermal_seconds(
+        args.cooldown_seconds, "SKYBELL_PERSISTENT_COOLDOWN_SECONDS", 120.0
+    )
     keeper = PersistentStreamKeeper(
         url,
         startup_delay_seconds=args.startup_delay,
         retry_delay_seconds=retry_seconds,
         max_retry_delay_seconds=max_retry_seconds,
+        cooldown_seconds=cooldown_seconds,
     )
     logger.info(
-        "Starting 24/7 persistent stream keeper -> %s (retry=%.0fs..%.0fs)",
+        "Starting persistent stream keeper -> %s (cooldown=%.0fs after healthy session, error_retry=%.0fs..%.0fs). "
+        "Note: ADC-VDB105 thermally overheats under continuous streaming; event-driven pre-warming is recommended.",
         keeper.safe_url,
+        keeper.cooldown_seconds,
         keeper.retry_delay_seconds,
         keeper.max_retry_delay_seconds,
     )
@@ -736,7 +808,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--duration",
         type=float,
         default=None,
-        help="Optional max stream duration in seconds (useful for testing)",
+        help="Max stream session duration in seconds (default: $SKYBELL_MAX_SESSION_SECONDS or 180; 0 disables cap)",
+    )
+    p_stream.add_argument(
+        "--reopen-cooldown",
+        type=float,
+        default=None,
+        help="Minimum settle seconds after the previous stream closed before reopening (default: $SKYBELL_REOPEN_COOLDOWN_SECONDS or 2.0)",
     )
     p_stream.add_argument(
         "--backend",
@@ -912,7 +990,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--prewarm-max-seconds",
         type=float,
         default=None,
-        help="Max continuous seconds for a single pre-warm session (default: $SKYBELL_PREWARM_MAX_SECONDS or 300; 0 disables cap)",
+        help="Max continuous seconds for a single pre-warm session (default: $SKYBELL_PREWARM_MAX_SECONDS or 180; 0 disables cap)",
+    )
+    p_events.add_argument(
+        "--prewarm-cooldown-seconds",
+        type=float,
+        default=None,
+        help="Thermal cooldown seconds after pre-warm hits its max cap before motion pre-warming resumes (default: $SKYBELL_PREWARM_COOLDOWN_SECONDS or 120; press bypasses)",
     )
     p_events.add_argument(
         "--prewarm-events",
@@ -969,6 +1053,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Maximum exponential backoff reconnect delay (default: $SKYBELL_PERSISTENT_MAX_RETRY_SECONDS or 60)",
     )
+    p_keep.add_argument(
+        "--cooldown-seconds",
+        type=float,
+        default=None,
+        help="Thermal cooldown seconds after a healthy stream session closes before reconnecting (default: $SKYBELL_PERSISTENT_COOLDOWN_SECONDS or 120)",
+    )
     p_keep.set_defaults(func=cmd_keepalive)
 
     return parser
@@ -990,7 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
     except MwsAuthError as exc:
         print(f"Authentication error: {exc}", file=sys.stderr)
         return 2
-    except (MwsError, ApkExtractError, FcmError, ValueError) as exc:
+    except (MwsError, ApkExtractError, FcmError, StreamLockTimeoutError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

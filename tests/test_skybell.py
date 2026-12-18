@@ -31,7 +31,15 @@ from skybell.backchannel import (
     generate_test_tone_pcm,
     scale_pcm_s16le,
 )
-from skybell.cli import _env_bool, _select_rules_to_subscribe, build_parser
+from skybell.cli import (
+    _env_bool,
+    _resolve_max_session_seconds,
+    _resolve_reopen_cooldown_seconds,
+    _resolve_thermal_seconds,
+    _select_rules_to_subscribe,
+    build_parser,
+)
+from skybell.stream_lock import StreamLockTimeoutError, StreamSessionLock
 from skybell.fcm import (
     EventDeduplicator,
     FcmCredentials,
@@ -879,10 +887,268 @@ class SkybellTests(unittest.TestCase):
                 "http://127.0.0.1:1985/api/stream.mp4?src=skybell_doorbell",
                 "--retry-seconds",
                 "15",
+                "--cooldown-seconds",
+                "120",
             ]
         )
         self.assertEqual(k_args.url, "http://127.0.0.1:1985/api/stream.mp4?src=skybell_doorbell")
         self.assertEqual(k_args.retry_seconds, 15.0)
+        self.assertEqual(k_args.cooldown_seconds, 120.0)
+
+    def test_stream_session_lock_serialization_cooldown_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_dir = Path(td)
+            # 1. Verify timeout when another holder keeps the lock
+            holder = StreamSessionLock(
+                5001, lock_dir=lock_dir, reopen_cooldown_seconds=0.0, acquire_timeout_seconds=1.0
+            )
+            contender = StreamSessionLock(
+                5001, lock_dir=lock_dir, reopen_cooldown_seconds=0.0, acquire_timeout_seconds=0.2
+            )
+            holder.acquire()
+            try:
+                with self.assertRaises(StreamLockTimeoutError):
+                    contender.acquire()
+            finally:
+                holder.release(record_close=False)
+
+            # 2. Verify record_close=False does NOT trigger cooldown
+            quick = StreamSessionLock(
+                5001, lock_dir=lock_dir, reopen_cooldown_seconds=0.5, acquire_timeout_seconds=1.0
+            )
+            waited_no_close = quick.acquire()
+            self.assertEqual(waited_no_close, 0.0)
+            quick.release(record_close=True)
+
+            # 3. Immediately reopening after a recorded close waits out the settle cooldown
+            t0 = time.monotonic()
+            reopen = StreamSessionLock(
+                5001, lock_dir=lock_dir, reopen_cooldown_seconds=0.35, acquire_timeout_seconds=2.0
+            )
+            waited = reopen.acquire()
+            elapsed = time.monotonic() - t0
+            try:
+                self.assertGreater(waited, 0.2)
+                self.assertGreaterEqual(elapsed, 0.25)
+            finally:
+                reopen.release(record_close=False)
+
+            # 4. Concurrent waiter unblocks cleanly once holder releases + settles
+            events: list[str] = []
+            h1 = StreamSessionLock(
+                5002, lock_dir=lock_dir, reopen_cooldown_seconds=0.25, acquire_timeout_seconds=2.0
+            )
+            h1.acquire()
+
+            def waiter() -> None:
+                h2 = StreamSessionLock(
+                    5002,
+                    lock_dir=lock_dir,
+                    reopen_cooldown_seconds=0.25,
+                    acquire_timeout_seconds=2.0,
+                )
+                with h2:
+                    events.append("h2_acquired")
+
+            t = threading.Thread(target=waiter, daemon=True)
+            t.start()
+            time.sleep(0.15)
+            self.assertEqual(events, [])
+            events.append("h1_releasing")
+            h1.release(record_close=True)
+            t.join(timeout=2.0)
+            self.assertEqual(events, ["h1_releasing", "h2_acquired"])
+
+    def test_stream_cap_and_reopen_cooldown_resolution(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SKYBELL_THERMAL_PROTECTION", None)
+            os.environ.pop("SKYBELL_MAX_SESSION_SECONDS", None)
+            os.environ.pop("SKYBELL_REOPEN_COOLDOWN_SECONDS", None)
+            os.environ.pop("SKYBELL_PREWARM_MAX_SECONDS", None)
+            os.environ.pop("SKYBELL_PREWARM_COOLDOWN_SECONDS", None)
+            os.environ.pop("SKYBELL_PERSISTENT_COOLDOWN_SECONDS", None)
+            self.assertEqual(_resolve_max_session_seconds(None), 180.0)
+            self.assertEqual(_resolve_reopen_cooldown_seconds(None), 2.0)
+            self.assertEqual(
+                _resolve_thermal_seconds(None, "SKYBELL_PREWARM_COOLDOWN_SECONDS", 120.0),
+                120.0,
+            )
+
+        # Master toggle SKYBELL_THERMAL_PROTECTION=false disables all thermal caps/cooldowns
+        # unless an explicit CLI flag is passed, while leaving reopen settle lock intact.
+        with patch.dict(
+            os.environ,
+            {
+                "SKYBELL_THERMAL_PROTECTION": "false",
+                "SKYBELL_MAX_SESSION_SECONDS": "180",
+                "SKYBELL_PREWARM_MAX_SECONDS": "180",
+                "SKYBELL_PREWARM_COOLDOWN_SECONDS": "120",
+                "SKYBELL_PERSISTENT_COOLDOWN_SECONDS": "120",
+            },
+        ):
+            self.assertIsNone(_resolve_max_session_seconds(None))
+            self.assertEqual(_resolve_max_session_seconds(10.0), 10.0)
+            self.assertEqual(
+                _resolve_thermal_seconds(None, "SKYBELL_PREWARM_MAX_SECONDS", 180.0), 0.0
+            )
+            self.assertEqual(
+                _resolve_thermal_seconds(None, "SKYBELL_PREWARM_COOLDOWN_SECONDS", 120.0), 0.0
+            )
+            self.assertEqual(
+                _resolve_thermal_seconds(None, "SKYBELL_PERSISTENT_COOLDOWN_SECONDS", 120.0), 0.0
+            )
+            self.assertEqual(
+                _resolve_thermal_seconds(90.0, "SKYBELL_PREWARM_COOLDOWN_SECONDS", 120.0), 90.0
+            )
+            self.assertEqual(_resolve_reopen_cooldown_seconds(None), 2.0)
+
+        with patch.dict(
+            os.environ,
+            {
+                "SKYBELL_THERMAL_PROTECTION": "true",
+                "SKYBELL_MAX_SESSION_SECONDS": "240",
+                "SKYBELL_REOPEN_COOLDOWN_SECONDS": "3.5",
+            },
+        ):
+            self.assertEqual(_resolve_max_session_seconds(None), 240.0)
+            self.assertEqual(_resolve_max_session_seconds(90.0), 90.0)
+            self.assertIsNone(_resolve_max_session_seconds(0.0))
+            self.assertEqual(_resolve_reopen_cooldown_seconds(None), 3.5)
+            self.assertEqual(_resolve_reopen_cooldown_seconds(0.0), 0.0)
+
+        with patch.dict(os.environ, {"SKYBELL_MAX_SESSION_SECONDS": "0"}):
+            self.assertIsNone(_resolve_max_session_seconds(None))
+
+        parser = build_parser()
+        s_args = parser.parse_args(["stream", "--duration", "120", "--reopen-cooldown", "4"])
+        self.assertEqual(s_args.duration, 120.0)
+        self.assertEqual(s_args.reopen_cooldown, 4.0)
+
+    def test_stream_prewarmer_thermal_cooldown_and_press_bypass(self) -> None:
+        state = {"requests": 0, "connected": threading.Event(), "closed": threading.Event()}
+
+        class CooldownHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                state["requests"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.end_headers()
+                state["connected"].set()
+                try:
+                    for _ in range(100):
+                        self.wfile.write(b"0123456789abcdef" * 32)
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+                finally:
+                    state["closed"].set()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CooldownHandler)
+        port = httpd.server_address[1]
+        srv_t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_t.start()
+
+        prewarmer = StreamPrewarmer(
+            f"http://127.0.0.1:{port}/api/stream.mp4?src=skybell_doorbell",
+            hold_seconds=1.0,
+            max_session_seconds=1.0,
+            cooldown_seconds=5.0,
+            cooldown_bypass_events=("press",),
+            trigger_events=("motion", "press"),
+            retry_delay_seconds=0.5,
+        )
+        motion_ev = classify_alarm_push({"EventTypeId": "15", "DeviceType": "11", "DeviceId": "5001"})
+        press_ev = classify_alarm_push({"EventTypeId": "136", "DeviceType": "11", "DeviceId": "5001"})
+
+        try:
+            # First motion hits the 1.0s max cap and finishes -> enters 5.0s thermal cooldown
+            self.assertTrue(prewarmer.trigger(motion_ev))
+            self.assertTrue(state["connected"].wait(2.0))
+            self.assertTrue(state["closed"].wait(2.5))
+            time.sleep(0.15)
+            self.assertFalse(prewarmer.is_active)
+            self.assertGreater(prewarmer.cooldown_remaining_seconds, 2.0)
+
+            # Another motion event during cooldown is skipped
+            self.assertFalse(prewarmer.trigger(motion_ev))
+            self.assertEqual(state["requests"], 1)
+
+            # A real doorbell button press bypasses cooldown immediately
+            state["connected"].clear()
+            self.assertTrue(prewarmer.trigger(press_ev))
+            self.assertTrue(state["connected"].wait(2.0))
+            self.assertEqual(state["requests"], 2)
+        finally:
+            prewarmer.close()
+            httpd.shutdown()
+            httpd.server_close()
+            srv_t.join(timeout=2.0)
+
+    def test_persistent_stream_keeper_thermal_cooldown_after_healthy_session(self) -> None:
+        timestamps: list[float] = []
+        second_connected = threading.Event()
+
+        class HealthyCloseHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                timestamps.append(time.monotonic())
+                req_no = len(timestamps)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.end_headers()
+                if req_no == 1:
+                    # Stay connected for 0.35s (> healthy_session_threshold_seconds=0.2s) then close cleanly
+                    for _ in range(7):
+                        self.wfile.write(b"0123456789abcdef" * 16)
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                    return
+                second_connected.set()
+                try:
+                    for _ in range(40):
+                        self.wfile.write(b"0123456789abcdef" * 16)
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HealthyCloseHandler)
+        port = httpd.server_address[1]
+        srv_t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_t.start()
+
+        keeper = PersistentStreamKeeper(
+            f"http://127.0.0.1:{port}/api/stream.mp4?src=skybell_doorbell",
+            startup_delay_seconds=0.0,
+            retry_delay_seconds=0.5,
+            max_retry_delay_seconds=2.0,
+            cooldown_seconds=0.9,
+            healthy_session_threshold_seconds=0.2,
+        )
+        stop_event = threading.Event()
+        t = threading.Thread(target=keeper.run_forever, args=(stop_event,), daemon=True)
+        t.start()
+        try:
+            self.assertTrue(second_connected.wait(4.0))
+            self.assertEqual(len(timestamps), 2)
+            # Gap between request 1 start (~0.35s stream) and request 2 start should include ~0.9s cooldown
+            gap = timestamps[1] - timestamps[0]
+            self.assertGreaterEqual(gap, 1.15)
+            stop_event.set()
+            keeper.close_active()
+            t.join(timeout=2.0)
+        finally:
+            stop_event.set()
+            keeper.close_active()
+            httpd.shutdown()
+            httpd.server_close()
+            srv_t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

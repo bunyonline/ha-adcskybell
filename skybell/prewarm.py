@@ -39,7 +39,9 @@ class StreamPrewarmer:
         url: str,
         *,
         hold_seconds: float = 65.0,
-        max_session_seconds: float = 300.0,
+        max_session_seconds: float = 180.0,
+        cooldown_seconds: float = 120.0,
+        cooldown_bypass_events: tuple[str, ...] = ("press",),
         trigger_events: tuple[str, ...] = ("motion", "press"),
         retry_delay_seconds: float = 5.0,
         connect_timeout: float = 20.0,
@@ -63,6 +65,10 @@ class StreamPrewarmer:
 
         self.hold_seconds = max(1.0, float(hold_seconds))
         self.max_session_seconds = max(0.0, float(max_session_seconds))
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self.cooldown_bypass_events = frozenset(
+            e.strip().lower() for e in cooldown_bypass_events if e.strip()
+        )
         self.trigger_events = frozenset(e.strip().lower() for e in trigger_events if e.strip())
         self.retry_delay_seconds = max(0.5, float(retry_delay_seconds))
         self.connect_timeout = max(2.0, float(connect_timeout))
@@ -75,6 +81,7 @@ class StreamPrewarmer:
         self._deadline: float = 0.0
         self._session_started: float = 0.0
         self._cap_logged: bool = False
+        self._cooldown_until: float = 0.0
 
     @property
     def safe_url(self) -> str:
@@ -85,12 +92,18 @@ class StreamPrewarmer:
         with self._lock:
             return self._worker is not None and self._worker.is_alive()
 
+    @property
+    def cooldown_remaining_seconds(self) -> float:
+        with self._lock:
+            return max(0.0, self._cooldown_until - time.monotonic())
+
     def trigger(self, event: AlarmPushEvent) -> bool:
         """Start or extend the pre-warm window for a matching event.
 
         Returns True if the event triggered/extended pre-warming, False if ignored.
         """
-        if event.kind.lower() not in self.trigger_events:
+        kind = event.kind.lower()
+        if kind not in self.trigger_events:
             return False
         if self._stop.is_set():
             return False
@@ -99,12 +112,27 @@ class StreamPrewarmer:
         with self._lock:
             starting = self._worker is None or not self._worker.is_alive()
             if starting:
+                if self._cooldown_until > now:
+                    if kind in self.cooldown_bypass_events:
+                        log.info(
+                            "Event %s bypassing pre-warm thermal cooldown (%.0fs remaining)",
+                            event.kind,
+                            self._cooldown_until - now,
+                        )
+                        self._cooldown_until = 0.0
+                    else:
+                        log.info(
+                            "Skipping pre-warm on %s event during thermal cooldown (%.0fs remaining)",
+                            event.kind,
+                            self._cooldown_until - now,
+                        )
+                        return False
                 self._session_started = now
                 self._cap_logged = False
             proposed = now + self.hold_seconds
             if self.max_session_seconds > 0:
                 max_end = self._session_started + self.max_session_seconds
-                if proposed > max_end:
+                if proposed >= max_end:
                     proposed = max_end
                     if not self._cap_logged:
                         log.info(
@@ -242,14 +270,31 @@ class StreamPrewarmer:
                     )
                     self._stop.wait(wait)
         finally:
+            entered_cooldown = False
             with self._lock:
-                elapsed = max(0.0, time.monotonic() - self._session_started)
+                now_done = time.monotonic()
+                elapsed = max(0.0, now_done - self._session_started)
+                if (
+                    not self._stop.is_set()
+                    and self.cooldown_seconds > 0
+                    and self.max_session_seconds > 0
+                    and self._cap_logged
+                ):
+                    self._cooldown_until = now_done + self.cooldown_seconds
+                    entered_cooldown = True
                 if self._worker is threading.current_thread():
                     self._worker = None
-            log.info(
-                "Motion/press pre-warm window cleared after %.0fs; released go2rtc stream",
-                elapsed,
-            )
+            if entered_cooldown:
+                log.info(
+                    "Motion/press pre-warm reached %.0fs cap; released go2rtc stream and entering %.0fs thermal cooldown",
+                    elapsed,
+                    self.cooldown_seconds,
+                )
+            else:
+                log.info(
+                    "Motion/press pre-warm window cleared after %.0fs; released go2rtc stream",
+                    elapsed,
+                )
 
     def close(self) -> None:
         self._stop.set()
@@ -271,11 +316,14 @@ DEFAULT_PREWARM_URL = "http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
 
 
 class PersistentStreamKeeper:
-    """Holds a go2rtc stream open 24/7 with backoff on disconnects.
+    """Holds a go2rtc stream open with thermal duty-cycle cooldown and error backoff.
 
-    Opt-in via `SKYBELL_PERSISTENT_STREAM=true` for doorbells that experience
-    voltage-drop/settling instability when streams are repeatedly opened and
-    closed. Uses exponential backoff on errors so an offline or rebooting
+    Opt-in via ``SKYBELL_PERSISTENT_STREAM=true``. Note that ADC-VDB105
+    hardware thermally overheats under continuous back-to-back streaming (~5 min
+    ceiling depending on ambient temperature), so ``skybell stream`` enforces a
+    per-session cap (default 180 s) and this keeper waits ``cooldown_seconds``
+    (default 120 s) after healthy sessions before reconnecting. On quick errors
+    it uses exponential backoff (10 s -> 60 s) so an offline or rebooting
     doorbell is never hammered.
     """
 
@@ -286,6 +334,8 @@ class PersistentStreamKeeper:
         startup_delay_seconds: float = 3.0,
         retry_delay_seconds: float = 10.0,
         max_retry_delay_seconds: float = 60.0,
+        cooldown_seconds: float = 120.0,
+        healthy_session_threshold_seconds: float = 60.0,
         connect_timeout: float = 20.0,
     ) -> None:
         parsed = urllib.parse.urlparse(url.strip())
@@ -308,6 +358,8 @@ class PersistentStreamKeeper:
         self.startup_delay_seconds = max(0.0, float(startup_delay_seconds))
         self.retry_delay_seconds = max(0.5, float(retry_delay_seconds))
         self.max_retry_delay_seconds = max(self.retry_delay_seconds, float(max_retry_delay_seconds))
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self.healthy_session_threshold_seconds = max(0.0, float(healthy_session_threshold_seconds))
         self.connect_timeout = max(2.0, float(connect_timeout))
 
         self._lock = threading.Lock()
@@ -405,6 +457,7 @@ class PersistentStreamKeeper:
         backoff = self.retry_delay_seconds
         while not stop_event.is_set():
             started = time.monotonic()
+            exc_msg: str | None = None
             try:
                 self._drain_forever(stop_event)
                 if stop_event.is_set():
@@ -412,13 +465,29 @@ class PersistentStreamKeeper:
             except (EOFError, OSError, http.client.HTTPException, RuntimeError) as exc:
                 if stop_event.is_set():
                     break
-                if time.monotonic() - started > 60.0:
-                    backoff = self.retry_delay_seconds
-                log.warning(
-                    "Persistent stream disconnected (%s); reconnecting in %.0fs",
-                    exc,
-                    backoff,
+                exc_msg = str(exc)
+
+            elapsed = time.monotonic() - started
+            if elapsed >= self.healthy_session_threshold_seconds and self.cooldown_seconds > 0:
+                backoff = self.retry_delay_seconds
+                wait = max(self.cooldown_seconds, self.retry_delay_seconds)
+                log.info(
+                    "Persistent stream ran %.0fs before closing (%s); cooling down %.0fs to protect doorbell thermals",
+                    elapsed,
+                    exc_msg or "EOF",
+                    wait,
                 )
+                if stop_event.wait(wait):
+                    break
+                continue
+
+            if elapsed >= self.healthy_session_threshold_seconds:
+                backoff = self.retry_delay_seconds
+            log.warning(
+                "Persistent stream disconnected (%s); reconnecting in %.0fs",
+                exc_msg or "EOF",
+                backoff,
+            )
             if stop_event.wait(backoff):
                 break
             backoff = min(backoff * 2.0, self.max_retry_delay_seconds)

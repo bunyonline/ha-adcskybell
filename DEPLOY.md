@@ -165,7 +165,7 @@ docker compose -f docker/docker-compose.yml logs -f --tail=50
    ```bash
    docker exec skybell-go2rtc python3 -m skybell talk --test-tone --tone-duration 2
    ```
-   You should hear a clean 440 Hz tone from the SkyBell's speaker. If the speaker stays silent, check the 2-way audio troubleshooting notes in Section 11 (e.g., `--talk-keepalive-silence` or `--talk-gain`).
+   You should hear a clean 440 Hz tone from the SkyBell's speaker. If the speaker stays silent, check the 2-way audio troubleshooting notes in Section 10 (e.g., `--talk-keepalive-silence` or `--talk-gain`).
 
 ---
 
@@ -308,10 +308,11 @@ SKYBELL_WEBHOOK_URL=http://127.0.0.1:8123/api/webhook/skybell_replace_with_rando
 
 # Option C — Motion/press stream pre-warming (optional)
 # Keeps go2rtc's `skybell_doorbell` stream warm until 65s after the last motion/press.
-# Note: requires an adequate doorbell power supply; disable if the doorbell crashes/resets.
+# Thermal protection is enabled by default (180s cap + 120s cooldown); comment out if unstable.
 # SKYBELL_PREWARM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
 # SKYBELL_PREWARM_SECONDS=65
-# SKYBELL_PREWARM_MAX_SECONDS=300
+# SKYBELL_PREWARM_MAX_SECONDS=180
+# SKYBELL_PREWARM_COOLDOWN_SECONDS=120
 # SKYBELL_PREWARM_EVENTS=motion,press
 ```
 
@@ -345,7 +346,7 @@ docker exec skybell-events python3 -m skybell notifications
 
 Confirm `Push enabled for this bridge device: True` and that your Doorbell Call rule (`type=43`) is marked `[x]`.
 
-*(If you want to inspect raw FCM payloads while pressing your doorbell, stop `skybell-events` briefly and run `docker compose -f docker/docker-compose.yml --profile events run --rm --entrypoint python3 skybell-events -m skybell -v events --print-raw`.)*
+*(If you want to inspect raw FCM payloads while pressing your doorbell, stop `skybell-events` briefly and run `docker compose -f docker/docker-compose.yml run --rm --entrypoint "python3 -m skybell -v events --print-raw" skybell-events`.)*
 
 ---
 
@@ -387,10 +388,10 @@ When `SKYBELL_WEBHOOK_URL` is set, `skybell-events` sends an HTTP `POST` with JS
   "doorbell_call_id": "",
   "subject": "Doorbell Button Push",
   "body": "Home: The button on Doorbell was pushed.",
-  "event_date": "2026-01-15T12:00:00.250Z",
+  "event_date": "2026-12-18T17:43:36.292Z",
   "event_guid": "",
   "image_url": "",
-  "received_at": "2026-01-15T12:00:00.500000+00:00"
+  "received_at": "2026-12-18T17:43:36.542339+00:00"
 }
 ```
 
@@ -464,18 +465,21 @@ Verify `binary_sensor.front_doorbell_button` turns `on` in Home Assistant **Deve
 
 ---
 
-### Option C — Motion/Press Stream Pre-Warming (Optional)
+### Option C — Motion/Press Stream Pre-Warming (Prevent Rapid-Churn Lockouts)
 
-Legacy SkyBell doorbells need a few seconds to settle after closing a cloud SRTP session before accepting a new one. Pre-warm Stream (`SKYBELL_PREWARM_URL`) improves stream connection times and reduces connection churn between the doorbell and Alarm.com's MWS cloud service during busy motion events (and does **not** block Alarm.com cloud clip recordings).
+Legacy SkyBell doorbells need a couple seconds to settle after closing a cloud SRTP session before accepting a new one. `skybell stream` automatically serializes opens/closes with a cross-process per-device lock (`SKYBELL_REOPEN_COOLDOWN_SECONDS=2.0`) and enforces a **3-minute thermal safety cap** (`SKYBELL_MAX_SESSION_SECONDS=180`). Enabling stream pre-warming in `skybell-events` additionally keeps a single shared `go2rtc` stream open for the duration of a motion/press window (and does **not** block Alarm.com cloud clip recordings):
 
-> **Warning — Power Supply Stability:** Pre-warm Stream and Persistent Stream improve connection times and reduce churn with Alarm.com's cloud, **however** they may cause instability if your doorbell's power supply (transformer or aging internal battery) is not adequate, and can cause the doorbell to crash or reset (entering pairing mode). If you experience any instability, **turn both features OFF** (comment out `SKYBELL_PREWARM_URL` and set `SKYBELL_PERSISTENT_STREAM=false`). Instant button-press and motion notifications (including the 65 s motion clear window) continue working identically with both disabled.
+> **Hardware Thermal Warning (`ADC-VDB105`):** The SkyBell `ADC-VDB105` has an internal Li-Po battery for temporary power, so crashes under sustained video streaming are primarily caused by **poor thermal design / overheating** rather than transformer power alone. Streaming continuously past ~4–5 minutes (faster in hot summer weather) can cause the doorbell to **overheat, drop off Wi-Fi, restart, or occasionally factory/pairing-mode reset itself**.
+> - **Keep streams short:** thermal protection is **enabled by default** (`SKYBELL_THERMAL_PROTECTION=true`, capping sessions at `180 s` with a `120 s` automated cooldown). Set `SKYBELL_THERMAL_PROTECTION=false` in `.env` if you want to turn all thermal caps and cooldowns off (e.g. on a doorbell model that doesn't overheat), or tune individual timers below.
+> - **Reduce extra heat:** **turn off Alarm.com cloud recording rules on the doorbell if you can** so motion/button events aren't continuously encoding and uploading clips on top of live streams.
 
 1. Add `SKYBELL_PREWARM_URL` to `.env` (update `:1984` if you changed `go2rtc`'s `api.listen` port in Section 4):
    ```env
    SKYBELL_PREWARM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
    # Optional overrides:
-   # SKYBELL_PREWARM_SECONDS=65       # Hold duration after last event (defaults to SKYBELL_MOTION_RESET_SECONDS = 65s)
-   # SKYBELL_PREWARM_MAX_SECONDS=300  # Max continuous session safety cap in seconds (0 disables cap)
+   # SKYBELL_PREWARM_SECONDS=65          # Hold duration after last event (defaults to SKYBELL_MOTION_RESET_SECONDS = 65s)
+   # SKYBELL_PREWARM_MAX_SECONDS=180     # Max continuous session cap in seconds (default: 180; 0 disables)
+   # SKYBELL_PREWARM_COOLDOWN_SECONDS=120 # Thermal cooldown after hitting max cap (motion paused; press bypasses)
    # SKYBELL_PREWARM_EVENTS=motion,press
    ```
 2. Rebuild and restart both containers:
@@ -487,13 +491,14 @@ Legacy SkyBell doorbells need a few seconds to settle after closing a cloud SRTP
 #### How it behaves
 - **Immediate wake:** On `motion` or `press`, `skybell-events` opens a lightweight background HTTP consumer to `go2rtc`’s `/api/stream.mp4?src=skybell_doorbell` (zero video/audio transcoding; keeps `skybell stream --talk-keepalive-silence` alive).
 - **Sliding 65 s clear window:** Every new motion/press re-trigger extends the hold timer by `SKYBELL_PREWARM_SECONDS` (default `65` s to bridge SkyBell’s ~50 s re-trigger cooldown) on the **same single connection** with zero teardown/restart churn.
-- **Seamless release & handoff:** Once 65 s pass with no new motion/press (or `SKYBELL_PREWARM_MAX_SECONDS`, default `300` s, is reached), `skybell-events` closes its background consumer. If nobody else is viewing, `go2rtc` cleanly stops `skybell stream` (`EndLiveStream`); if a human viewer is still watching, `go2rtc` keeps the stream alive uninterrupted until the last viewer leaves.
+- **Thermal cap & automatic cooldown:** Once 65 s pass with no new motion/press — or `SKYBELL_PREWARM_MAX_SECONDS` (default **`180` s**) is reached — `skybell-events` closes its background consumer. If the session hit the 180 s cap (e.g. non-stop motion), **motion pre-warming automatically pauses for `SKYBELL_PREWARM_COOLDOWN_SECONDS` (default `120` s)** so the doorbell cools down, while a real **doorbell button `press`** or **manual Home Assistant live view** still opens immediately.
+- **Seamless handoff:** If a human viewer is still watching when pre-warm releases, `go2rtc` keeps the stream alive seamlessly until either the viewer disconnects or `SKYBELL_MAX_SESSION_SECONDS` (`180` s) closes it cleanly.
 - **Settling retry:** If the doorbell was still settling from an earlier close, `skybell-events` waits `5` s before retrying instead of hammering Alarm.com.
 - **Bonus:** Tapping a doorbell notification opens live video nearly instantaneously, and `skybell_doorbell_speaker` automations work immediately on motion/press without needing a live viewer open.
 
 #### Expected logs in `docker logs -f skybell-events`
 ```text
-INFO skybell.cli: Stream pre-warming enabled -> http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell (events=motion,press, hold=65s, max=300s)
+INFO skybell.cli: Stream pre-warming enabled -> http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell (events=motion,press, hold=65s, max=180s, cooldown=120s)
 INFO skybell.prewarm: Pre-warming go2rtc stream on motion event (holding for 65s)
 INFO skybell.prewarm: Pre-warm connected to go2rtc (http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell)
 INFO skybell.prewarm: Extended go2rtc pre-warm window on motion event (65s remaining)
@@ -502,17 +507,18 @@ INFO skybell.prewarm: Motion/press pre-warm window cleared after 115s; released 
 
 ---
 
-### Option D — Persistent 24/7 Stream Mode (Opt-In)
+### Option D — Persistent Stream Mode (Opt-In, Duty-Cycled)
 
-Persistent Stream (`SKYBELL_PERSISTENT_STREAM=true`) keeps the `skybell_doorbell` stream open continuously inside `skybell-go2rtc` (works with or without `skybell-events`), eliminating connection startup delay and open/close churn with Alarm.com's MWS cloud.
+> **Warning — Thermal Hardware Limit (`ADC-VDB105`):** Soak testing confirms the `ADC-VDB105` has poor thermal dissipation and **will overheat, disconnect from Wi-Fi, restart, and sometimes reset itself** when streamed continuously (~5 minutes in calm weather, longer in cold wind, shorter in summer heat; ~9 minutes at ~85% duty cycle). Because the doorbell uses an internal Li-Po battery for temporary power, this is primarily a **thermal** limitation, not just transformer power. Continuous cloud relay streaming is also likely against Alarm.com's terms of service. **Keep streams short, disable Alarm.com doorbell recording rules if you can, and use on-demand viewing or Option C (Motion/Press Pre-Warming) instead.**
 
-> **Warning — Power Stability & Cloud Policy:** Pre-warm Stream and Persistent Stream may cause instability if your doorbell's power supply is not adequate, and can cause the doorbell to crash or reset (entering pairing mode). Keeping a 24/7 stream open also uses continuous bandwidth/power, may increase doorbell heat or battery wear, and is likely against Alarm.com's terms of service. It is **disabled by default**—if you experience any instability, turn both `SKYBELL_PERSISTENT_STREAM` and `SKYBELL_PREWARM_URL` **OFF**.
+If you still opt in (`SKYBELL_PERSISTENT_STREAM=true`), the bridge protects the doorbell with an automatic thermal duty cycle: `skybell stream` cleanly closes each session at `SKYBELL_MAX_SESSION_SECONDS` (default **`180` s**), and `keepalive` waits `SKYBELL_PERSISTENT_COOLDOWN_SECONDS` (default **`120` s**) before reopening:
 
 1. Add to `.env`:
    ```env
    SKYBELL_PERSISTENT_STREAM=true
-   # Optional overrides (only needed if you changed go2rtc's :1984 port or stream name):
+   # Optional overrides:
    # SKYBELL_PERSISTENT_STREAM_URL=http://127.0.0.1:1984/api/stream.mp4?src=skybell_doorbell
+   # SKYBELL_PERSISTENT_COOLDOWN_SECONDS=120
    # SKYBELL_PERSISTENT_RETRY_SECONDS=10
    # SKYBELL_PERSISTENT_MAX_RETRY_SECONDS=60
    ```
@@ -523,8 +529,9 @@ Persistent Stream (`SKYBELL_PERSISTENT_STREAM=true`) keeps the `skybell_doorbell
    ```
 
 How it works:
-- When `SKYBELL_PERSISTENT_STREAM=true`, the container entrypoint launches `python3 -m skybell keepalive` alongside `go2rtc` to hold a single lightweight HTTP consumer open on `skybell_doorbell` (zero video/audio transcoding).
-- If the doorbell or Alarm.com's relay drops the connection, it reconnects with exponential backoff (`10 s → 20 s → 40 s → 60 s`, resetting back to `10 s` once a stream stays healthy for >60 s) so it never hammers an offline doorbell.
+- When `SKYBELL_PERSISTENT_STREAM=true`, the container entrypoint launches `python3 -m skybell keepalive` alongside `go2rtc` to hold a lightweight HTTP consumer open on `skybell_doorbell` (zero video/audio transcoding).
+- After a healthy session closes at the `180 s` cap, `keepalive` waits `SKYBELL_PERSISTENT_COOLDOWN_SECONDS` (`120 s`) so the doorbell cools down before reconnecting.
+- If the doorbell or Alarm.com's relay drops quickly (`<60 s` error), it falls back to exponential backoff (`10 s → 20 s → 40 s → 60 s`) so it never hammers an offline doorbell.
 - On `docker stop` / container shutdown, it disconnects cleanly so `go2rtc` sends `EndLiveStream`.
 - If you also run `skybell-events`, it automatically skips redundant motion pre-warming while `SKYBELL_PERSISTENT_STREAM=true`.
 - To return to on-demand streaming, set `SKYBELL_PERSISTENT_STREAM=false` (or remove the line) and restart the container.
@@ -537,11 +544,11 @@ Works identically whether your `binary_sensor` came from MQTT Discovery or the W
 
 ```yaml
 alias: "Front Doorbell Pressed Notification"
-triggers:
-  - trigger: state
+trigger:
+  - platform: state
     entity_id: binary_sensor.doorbell_doorbell   # or binary_sensor.front_doorbell_button
     to: "on"
-actions:
+action:
   - action: notify.mobile_app_your_phone
     data:
       title: "Doorbell"
@@ -605,9 +612,10 @@ Your `.env` and `data/state.json` are preserved across rebuilds.
 | `websocket: origin not allowed` in `go2rtc` logs | A dashboard card is connecting to `go2rtc` from another host/port. Set `SKYBELL_API_ORIGIN` to your Home Assistant origin (or `*` on a trusted LAN) in `.env` and restart the container. |
 | WebRTC fails to connect or stalls on ICE (especially over Tailscale/LAN) | Set `SKYBELL_WEBRTC_CANDIDATE=<host-lan-or-tailscale-ip>:8555` in `.env` (make sure it isn't set to an empty string) and restart the container. |
 | Stream cuts off after ~47 seconds when only listening | Keep `--talk-keepalive-silence` enabled on `skybell stream` in `docker/go2rtc.yaml` (enabled by default); Alarm.com's relay expects continuous two-way SRTP audio traffic to hold the session open. |
+| Stream closes cleanly after 3 minutes | Intentional thermal protection (`SKYBELL_THERMAL_PROTECTION=true`, `SKYBELL_MAX_SESSION_SECONDS=180`) to keep `ADC-VDB105` from overheating/rebooting. Reopen the stream if needed, raise `SKYBELL_MAX_SESSION_SECONDS`, or set `SKYBELL_THERMAL_PROTECTION=false` in `.env` to disable all thermal caps/cooldowns (not recommended for `ADC-VDB105`). |
 | Doorbell speaker is silent during talkback / `--test-tone` | 1) Check `docker logs skybell-go2rtc` for `Enabled 2-way SRTP audio TX` and `Backchannel talker connected`. 2) Ensure `--talk-keepalive-silence` is enabled in `docker/go2rtc.yaml`. 3) Try `--talk-gain 2.0` if output is just very quiet. |
 | Echo / feedback while talking | The `ADC-VDB105` is half-duplex (`sfd=false`). Use press-and-hold (`type: moment`) on Advanced Camera Card, and optionally add `--duck-on-talk` to the `skybell stream` command in `docker/go2rtc.yaml` to mute listen-in audio while speaking. |
-| Port `1984` / `8554` already in use | Change the listen ports in `docker/go2rtc.yaml` (see Section 4), update `SKYBELL_PREWARM_URL` / `SKYBELL_PERSISTENT_STREAM_URL` if enabled, and restart the container. |
+| Port `1984` / `8554` already in use | Change the listen ports in `docker/go2rtc.yaml` (see Section 4) and restart the container. |
 | Need verbose logs | Temporarily change the `exec:` command in `docker/go2rtc.yaml` to `exec:python3 -m skybell -v stream ...` and inspect `docker compose -f docker/docker-compose.yml logs -f`. |
 | `Firebase FCM config is not in state.json yet` | Re-run `python3 -m skybell extract-haiku <alarm.apkm> --save` so both `ALARM_HAIKU` and the Firebase config are saved into `data/state.json`. |
 | `skybell events` connects to Google MCS but no press events arrive | 1) Run `docker exec skybell-events python3 -m skybell notifications` to verify `Push enabled: True` and that your Doorbell Call (`type=43`) rule has `[x]`. 2) In the Alarm.com / Telus app under **Notifications**, confirm a Doorbell Call / Button Push notification rule exists and includes `Home Assistant SkyBell`. 3) Run `skybell -v events --print-raw` while pressing the doorbell to inspect raw FCM fields. |
@@ -615,4 +623,4 @@ Your `.env` and `data/state.json` are preserved across rebuilds.
 | `MQTT broker refused connection (CONNACK rc=4/5)` | Wrong MQTT username/password (`SKYBELL_MQTT_USERNAME` / `SKYBELL_MQTT_PASSWORD`) or ACL restriction on your Mosquitto broker. |
 | Webhook `POST` fails or HA sensor stays `unknown` | 1) Confirm Home Assistant was restarted after adding the `template:` block. 2) Ensure `webhook_id` in `configuration.yaml` matches `SKYBELL_WEBHOOK_URL` exactly. 3) If HA runs in bridge Docker networking, use your host LAN IP instead of `127.0.0.1` and ensure `local_only: true` accepts the Docker subnet (or omit `local_only` if behind a local proxy). |
 | `Pre-warm stream interrupted` in `skybell-events` logs | 1) Verify `skybell-go2rtc` is running and reachable at `SKYBELL_PREWARM_URL` (update `:1984` if you changed `go2rtc`'s API port). 2) A single transient failure right after a prior viewer closed the stream is normal while the SkyBell settles; `skybell-events` retries automatically after 5 s. |
-| Doorbell crashes, reboots, or resets into pairing mode | Pre-warm Stream (`SKYBELL_PREWARM_URL`) and Persistent Stream (`SKYBELL_PERSISTENT_STREAM=true`) increase power draw and can cause brownouts/resets if the doorbell transformer or internal battery is inadequate. Turn both features **OFF** in `.env` and restart the containers—instant motion/button notifications will continue working unchanged. |
+| Doorbell overheats, drops Wi-Fi, restarts, or resets into pairing mode | The `ADC-VDB105` has poor thermal dissipation and can overheat/restart (and occasionally factory-reset) under sustained streaming, especially in warm weather. Keep `SKYBELL_THERMAL_PROTECTION=true` (default `180 s` cap + `120 s` cooldown), disable Alarm.com cloud recording rules on the doorbell if you can, and turn off `SKYBELL_PERSISTENT_STREAM` / `SKYBELL_PREWARM_URL` if instability persists — instant motion and button-press notifications will continue working unchanged. |
